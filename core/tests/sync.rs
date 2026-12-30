@@ -254,9 +254,9 @@ fn formatting_only_touches_what_changed() {
     let reqs = check(&doc(vec![p("one two")]), &doc(vec![Block::Para(para)]));
     assert_eq!(reqs.len(), 1);
     assert_eq!(
-        reqs[0].to_json(),
+        reqs[0].to_json("t.1"),
         serde_json::json!({ "updateTextStyle": {
-            "range": { "startIndex": 5, "endIndex": 8 },
+            "range": { "startIndex": 5, "endIndex": 8, "tabId": "t.1" },
             "textStyle": { "bold": true },
             "fields": "bold",
         }})
@@ -264,22 +264,25 @@ fn formatting_only_touches_what_changed() {
 }
 
 /// The convention for a page reference is the one Google Docs users already
-/// have: a link to the other doc, showing its title.
+/// have: a link to the other tab, showing its title.
 #[test]
 fn a_page_reference_is_an_ordinary_docs_link() {
-    let mut para = Para::text(ParaStyle::default(), "See ");
-    para.push_text("Roadmap", Style { link: Some(doc_url("abc123")), ..Default::default() });
-    let target = doc(vec![Block::Para(para)]);
+    let with = |link: String| {
+        let mut para = Para::text(ParaStyle::default(), "See ");
+        para.push_text("Guilds", Style { link: Some(link), ..Default::default() });
+        doc(vec![Block::Para(para)])
+    };
+    let target = with(tab_link("t.g"));
     let reqs = check(&doc(vec![p("See ")]), &target);
-    assert_eq!(reqs[0].to_json(), serde_json::json!({
-        "insertText": { "location": { "index": 5 }, "text": "Roadmap" }
+    assert_eq!(reqs[0].to_json("t.1"), serde_json::json!({
+        "insertText": { "location": { "index": 5, "tabId": "t.1" }, "text": "Guilds" }
     }));
-    let json = reqs[1].to_json();
-    assert_eq!(
-        json["updateTextStyle"]["textStyle"],
-        serde_json::json!({ "link": { "url": "https://docs.google.com/document/d/abc123/edit" } })
-    );
-    assert_eq!(target.references(), ["abc123"]);
+    let link = |d: &Doc| plan(&doc(vec![p("See ")]), d)[1].to_json("t.1")["updateTextStyle"]["textStyle"]["link"].clone();
+    assert_eq!(link(&target), serde_json::json!({ "tabId": "t.g" }));
+    assert_eq!(target.references("any"), ["t.g"]);
+    // Links to a heading keep the tab that the heading is in.
+    assert_eq!(link(&with("#heading=h.x&tab=t.g".into())), serde_json::json!({ "heading": { "id": "h.x", "tabId": "t.g" } }));
+    assert_eq!(link(&with("#bookmark=b".into())), serde_json::json!({ "bookmark": { "id": "b", "tabId": "t.1" } }));
 }
 
 struct Rng(u64);

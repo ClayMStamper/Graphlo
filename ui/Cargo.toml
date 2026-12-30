@@ -22,7 +22,7 @@ console_error_panic_hook = "0.1"
 version = "0.3"
 features = [
   "CanvasRenderingContext2d", "Clipboard", "ClipboardEvent", "CssStyleDeclaration", "DataTransfer", "DomParser",
-  "DomRect", "DomTokenList", "DragEvent", "Document", "Element", "HtmlCanvasElement", "HtmlDialogElement", "HtmlDocument", "HtmlElement", "HtmlInputElement",
+  "DomRect", "DomTokenList", "DragEvent", "Document", "Element", "HtmlCanvasElement", "HtmlCollection", "HtmlDialogElement", "HtmlDocument", "HtmlElement", "HtmlInputElement",
   "HtmlSelectElement", "InputEvent", "KeyboardEvent", "MediaQueryList", "MouseEvent", "Node", "NodeList",
   "PointerEvent", "Range", "ResizeObserver", "Selection", "Storage", "SubmitEvent", "SupportedType", "Text", "TextMetrics",
   "WheelEvent", "Window", "VisibilityState",

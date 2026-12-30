@@ -15,8 +15,8 @@ use backend::Backend;
 use dialogs::Dialogs;
 use editor::{Editor, EditorView, Toolbar};
 use graph_view::GraphView;
-use graphlo_core::doc::doc_url;
-use leptos::html::Input;
+use graphlo_core::doc::tab_url;
+use leptos::html::{Div, Input};
 use leptos::prelude::*;
 use sidebar::Sidebar;
 
@@ -34,12 +34,18 @@ fn Root() -> impl IntoView {
             ev.prevent_default();
             app.dialog.set(Dialog::Search);
         }
+        if ev.key() == "F2" && app.dialog.get_untracked() == Dialog::None {
+            ev.prevent_default();
+            app.renaming.set(app.current.get_untracked());
+        }
     });
     window_event_listener(leptos::ev::focus, move |_| {
         if app.backend.get_untracked() == Backend::Google {
-            leptos::task::spawn_local(async move { let _ = app.refresh().await; });
+            leptos::task::spawn_local(app.refresh());
         }
     });
+    let panes = NodeRef::<Div>::new();
+    let split = RwSignal::new(store::get::<f64>(SPLIT).unwrap_or(HALF).clamp(0.1, 0.9));
     let layout = move |label: &'static str, l: Layout| {
         view! {
             <button aria-pressed=move || (app.layout.get() == l).to_string() on:click=move |_| app.layout.set(l)>
@@ -58,11 +64,14 @@ fn Root() -> impl IntoView {
                         {layout("Page", Layout::Page)} {layout("Split", Layout::Split)} {layout("Graph", Layout::Graph)}
                     </div>
                 </div>
-                <div class="panes">
+                <div class="panes" node_ref=panes style=move || format!("--split:{}%", split.get() * 100.0)>
                     // Hidden rather than removed: the editor holds the caret.
                     <div class="pane" class:hidden=move || app.layout.get() == Layout::Graph>
                         <PageView editor />
                     </div>
+                    <Show when=move || app.layout.get() == Layout::Split>
+                        <Divider split panes />
+                    </Show>
                     <Show when=move || app.layout.get() != Layout::Page>
                         <GraphView />
                     </Show>
@@ -70,6 +79,73 @@ fn Root() -> impl IntoView {
             </main>
         </div>
         <Dialogs editor />
+    }
+}
+
+const SPLIT: &str = "graphlo.split";
+/// The page's share of the width, to begin with.
+const HALF: f64 = 0.54;
+
+/// The line between the page and the graph. Drag it, use the arrow keys, or
+/// double-click to put it back.
+#[component]
+fn Divider(split: RwSignal<f64>, panes: NodeRef<Div>) -> impl IntoView {
+    let dragging = RwSignal::new(false);
+    // On a narrow window the graph is below the page instead of beside it.
+    let area = move || {
+        let r = panes.get_untracked()?.get_bounding_client_rect();
+        let stacked = window().match_media("(max-width: 820px)").ok().flatten().is_some_and(|m| m.matches());
+        Some(if stacked { (true, r.top(), r.height()) } else { (false, r.left(), r.width()) })
+    };
+    let set = move |share: f64| {
+        let Some((stacked, _, size)) = area() else { return };
+        // Both sides stay big enough to use.
+        let least = (if stacked { 140.0 } else { 260.0 } / size.max(1.0)).min(0.45);
+        split.set(share.clamp(least, 1.0 - least));
+        store::set(SPLIT, &split.get_untracked());
+    };
+    view! {
+        <div
+            class="divider"
+            class:dragging=dragging
+            role="separator"
+            tabindex="0"
+            aria-label="Resize the page and the graph"
+            aria-valuenow=move || (split.get() * 100.0).round().to_string()
+            aria-valuemin="0"
+            aria-valuemax="100"
+            title="Drag to resize. Double-click to reset."
+            on:pointerdown=move |ev| {
+                if ev.button() != 0 {
+                    return;
+                }
+                ev.prevent_default(); // No text selection on the way.
+                dragging.set(true);
+                if let Some(t) = ev.target() {
+                    let _ = wasm_bindgen::JsCast::unchecked_into::<web_sys::Element>(t).set_pointer_capture(ev.pointer_id());
+                }
+            }
+            on:pointermove=move |ev| {
+                if dragging.get_untracked() {
+                    if let Some((stacked, start, size)) = area() {
+                        let at = if stacked { ev.client_y() } else { ev.client_x() } as f64;
+                        set((at - start) / size.max(1.0));
+                    }
+                }
+            }
+            on:pointerup=move |_| dragging.set(false)
+            on:pointercancel=move |_| dragging.set(false)
+            on:dblclick=move |_| set(HALF)
+            on:keydown=move |ev| {
+                let step = match ev.key().as_str() {
+                    "ArrowLeft" | "ArrowUp" => -0.03,
+                    "ArrowRight" | "ArrowDown" => 0.03,
+                    _ => return,
+                };
+                ev.prevent_default();
+                set(split.get_untracked() + step);
+            }
+        ></div>
     }
 }
 
@@ -183,7 +259,7 @@ fn PageView(editor: Editor) -> impl IntoView {
                         <Show when=move || app.backend.get() == Backend::Google>
                             <button on:click=move |_| {
                                 if let Some(id) = id.get_untracked() {
-                                    shell::open_url(&doc_url(&id));
+                                    shell::open_url(&tab_url(&app.book_id(), &id));
                                 }
                             }>"Open in Google Docs"</button>
                         </Show>
@@ -223,8 +299,8 @@ fn PageView(editor: Editor) -> impl IntoView {
         <Show when=move || !shown() && !app.loading.get()>
             <div class="nothing">
                 <img src="/logo.svg" alt="" width="72" height="72" />
-                <p>"No page yet."</p>
-                <button class="primary" on:click=move |_| app.new_page(None)>"New page"</button>
+                <p>"No doc is open."</p>
+                <button class="primary" on:click=move |_| app.dialog.set(Dialog::OpenDoc)>"Open a doc"</button>
             </div>
         </Show>
     }

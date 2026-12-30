@@ -1,24 +1,28 @@
 //! The state of the app, and everything that changes it.
+//!
+//! One Google Doc is open at a time: the book. Its tabs are the pages. A book
+//! is always read whole, and written one tab at a time.
 
 use crate::backend::{Backend, Error, Found};
 use crate::shell::{self, Account};
 use crate::{google, store};
+use gloo_timers::future::TimeoutFuture;
 use graphlo_core::doc::Doc;
-use graphlo_core::gdoc::Remote;
+use graphlo_core::gdoc::Book;
 use graphlo_core::merge::merge;
 use graphlo_core::tree::{Page, Tree};
-use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
 
 const SAVE_AFTER: u32 = 1200;
 const REFRESH_EVERY: u32 = 20_000;
 const DRAFT: &str = "graphlo.draft.";
-const REFS: &str = "graphlo.refs";
 const VIEW: &str = "graphlo.view";
+const LAST: &str = "graphlo.last";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
@@ -46,20 +50,30 @@ pub enum Dialog {
     None,
     Search,
     Connect,
-    AddDocs,
+    OpenDoc,
     Delete(String),
     Link,
 }
 
-/// An open document. `base` is what the server has, `current` what is on screen.
+/// One tab. `base` is what the server has, `current` what is on screen.
 struct Session {
     base: Doc,
     current: Doc,
+}
+
+/// What is known about a book besides what is on screen.
+#[derive(Default)]
+struct Shelf {
+    sessions: HashMap<String, Session>,
     revision: Option<String>,
+    /// Drive's stamp for the last change, to see when to read it again.
+    modified: String,
     saving: bool,
-    /// Counts the starts and ends of saves. A document asked for on one side
-    /// of either is out of date on the other.
-    saves: u32,
+    /// Changes to the tabs themselves that Google has not confirmed yet.
+    pending: u32,
+    /// Counts the starts and ends of everything written. A book asked for on
+    /// one side of either is out of date on the other.
+    epoch: u32,
     edits: u32,
 }
 
@@ -70,25 +84,32 @@ struct Draft {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Seen {
-    version: String,
-    refs: Vec<String>,
+struct Last {
+    id: String,
+    title: String,
+    tab: Option<String>,
 }
 
 thread_local! {
-    static SESSIONS: RefCell<HashMap<String, Session>> = RefCell::default();
-    static SEEN: RefCell<HashMap<String, Seen>> = RefCell::default();
-    /// Drive's search lags behind its own changes, so pages just created or
-    /// deleted here are remembered for a while. The time is when they expire.
-    static RECENT: RefCell<HashMap<String, (f64, Option<Page>)>> = RefCell::default();
-    static CHANGES: Cell<u32> = const { Cell::new(0) };
-    static SCANNING: Cell<bool> = const { Cell::new(false) };
+    static SHELVES: RefCell<HashMap<String, Shelf>> = RefCell::default();
+}
+
+fn shelf<T>(book: &str, f: impl FnOnce(&mut Shelf) -> T) -> T {
+    SHELVES.with_borrow_mut(|s| match s.get_mut(book) {
+        Some(s) => f(s),
+        None => f(s.entry(book.into()).or_default()),
+    })
+}
+
+fn draft_key(book: &str, tab: &str) -> String {
+    format!("{DRAFT}{book}/{tab}")
 }
 
 #[derive(Clone, Copy)]
 pub struct App {
     pub backend: RwSignal<Backend>,
     pub account: RwSignal<Account>,
+    pub book: RwSignal<Option<Found>>,
     pub tree: RwSignal<Tree>,
     pub refs: RwSignal<HashMap<String, Vec<String>>>,
     pub current: RwSignal<Option<String>>,
@@ -101,14 +122,8 @@ pub struct App {
     pub loading: RwSignal<bool>,
     /// The page whose title should get the keyboard, once it is shown.
     pub name_me: RwSignal<Option<String>>,
-}
-
-fn changed_here() {
-    CHANGES.set(CHANGES.get() + 1);
-}
-
-fn saves(id: &str) -> u32 {
-    SESSIONS.with_borrow(|s| s.get(id).map_or(0, |s| s.saves))
+    /// The page being renamed in the sidebar.
+    pub renaming: RwSignal<Option<String>>,
 }
 
 impl App {
@@ -117,6 +132,7 @@ impl App {
         let app = App {
             backend: RwSignal::new(Backend::Sample),
             account: RwSignal::new(Account::default()),
+            book: RwSignal::new(None),
             tree: RwSignal::new(Tree::default()),
             refs: RwSignal::new(HashMap::new()),
             current: RwSignal::new(None),
@@ -127,9 +143,17 @@ impl App {
             redraw: RwSignal::new(0),
             loading: RwSignal::new(true),
             name_me: RwSignal::new(None),
+            renaming: RwSignal::new(None),
         };
-        SEEN.set(store::get(REFS).unwrap_or_default());
         Effect::new(move || store::set(VIEW, &(app.layout.get(), app.links.get())));
+        Effect::new(move || {
+            let (book, tab) = (app.book.get(), app.current.get());
+            if app.backend.get_untracked() == Backend::Google && tab.is_some() {
+                if let Some(b) = book {
+                    store::set(LAST, &Last { id: b.id, title: b.title, tab });
+                }
+            }
+        });
         spawn_local(async move {
             if let Ok(a) = shell::account().await {
                 let ready = a.signed_in;
@@ -143,9 +167,8 @@ impl App {
         spawn_local(async move {
             loop {
                 TimeoutFuture::new(REFRESH_EVERY).await;
-                let visible = document().visibility_state() == web_sys::VisibilityState::Visible;
-                if visible && app.backend.get_untracked() == Backend::Google {
-                    let _ = app.refresh().await;
+                if document().visibility_state() == web_sys::VisibilityState::Visible {
+                    app.refresh().await;
                 }
             }
         });
@@ -164,279 +187,267 @@ impl App {
     fn problem(self, e: impl ToString) {
         self.status.set(Status::Problem(e.to_string()));
     }
+    pub fn book_id(self) -> String {
+        self.book.with_untracked(|b| b.as_ref().map(|b| b.id.clone()).unwrap_or_default())
+    }
 
-    /// Reads the workspace from scratch.
+    // ---- Books ----
+
+    /// Goes back to the doc that was open last, or asks for one.
     async fn start(self) {
-        self.loading.set(true);
-        RECENT.with_borrow_mut(HashMap::clear); // Those were another workspace's.
-        changed_here();
+        self.status.set(Status::Saved);
+        match self.backend.get_untracked() {
+            Backend::Sample => {
+                let docs = Backend::Sample.docs("").await.unwrap_or_default();
+                if let Some(d) = docs.into_iter().next() {
+                    self.show_book(d, None).await;
+                }
+            }
+            Backend::Google => match store::get::<Last>(LAST) {
+                Some(l) => self.show_book(Found { id: l.id, title: l.title }, l.tab).await,
+                None => {
+                    self.close_book();
+                    self.dialog.set(Dialog::OpenDoc);
+                }
+            },
+        }
+    }
+
+    fn close_book(self) {
+        self.book.set(None);
+        self.current.set(None);
+        self.renaming.set(None);
         self.tree.set(Tree::default());
         self.refs.set(HashMap::new());
-        self.current.set(None);
-        self.status.set(Status::Saved);
-        let ok = self.refresh().await;
         self.loading.set(false);
-        if ok {
-            let first = self.tree.with_untracked(|t| t.walk().first().map(|(id, _)| id.clone()));
-            if let Some(id) = first {
-                self.open(&id);
-            }
-            self.resume_drafts();
-        }
     }
 
-    /// Unsaved work from a previous run, or from before signing out.
-    fn resume_drafts(self) {
-        for key in store::keys(DRAFT) {
-            let id = key[DRAFT.len()..].to_string();
-            if self.tree.with_untracked(|t| t.get(&id).is_some()) {
-                spawn_local(async move { self.fetch(&id).await });
+    pub fn open_book(self, book: Found, tab: Option<String>) {
+        let old = self.book_id();
+        if old == book.id {
+            if let Some(t) = tab {
+                self.open(&t);
             }
-        }
-    }
-
-    pub async fn refresh(self) -> bool {
-        let backend = self.backend.get_untracked();
-        let before = CHANGES.get();
-        let mut pages = match backend.pages().await {
-            Ok(p) => p,
-            Err(e) => {
-                self.problem(e);
-                return false;
-            }
-        };
-        if self.backend.get_untracked() != backend || CHANGES.get() != before {
-            return true; // Stale already; the next round will do.
-        }
-        let now = js_sys::Date::now();
-        RECENT.with_borrow_mut(|recent| {
-            recent.retain(|_, (until, _)| *until > now);
-            for (id, (_, page)) in recent.iter() {
-                match page {
-                    None => pages.retain(|p| p.id != *id),
-                    Some(p) if !pages.iter().any(|q| q.id == *id) => pages.push(p.clone()),
-                    _ => {}
-                }
-            }
-        });
-        let tree = Tree::new(pages);
-        if self.tree.with_untracked(|t| *t != tree) {
-            self.tree.set(tree);
-        }
-        if matches!(self.status.get_untracked(), Status::Problem(_)) && self.unsaved() == 0 {
-            self.status.set(Status::Saved);
-        }
-        spawn_local(self.scan());
-        true
-    }
-
-    fn unsaved(self) -> usize {
-        SESSIONS.with_borrow(|s| s.values().filter(|s| s.base != s.current).count())
-    }
-
-    /// Reads every doc that changed since it was last read, for its references.
-    async fn scan(self) {
-        if SCANNING.replace(true) {
             return;
         }
-        let mut todo = vec![];
-        let known = SEEN.with_borrow(|seen| {
-            self.tree.with_untracked(|t| {
-                let mut known = HashMap::new();
-                for p in t.pages() {
-                    match seen.get(&p.id) {
-                        Some(s) => {
-                            known.insert(p.id.clone(), s.refs.clone());
-                            if s.version != p.version {
-                                todo.push(p.clone());
-                            }
-                        }
-                        None => todo.push(p.clone()),
-                    }
-                }
-                known
-            })
+        spawn_local(async move {
+            self.show_book(book, tab).await;
         });
-        self.refs.update(|r| {
-            for (id, refs) in known {
-                r.entry(id).or_insert(refs);
-            }
-        });
-        let backend = self.backend.get_untracked();
-        for batch in todo.chunks(4) {
-            let loads = batch.iter().map(|p| async move { (p, saves(&p.id), backend.load(&p.id).await) });
-            for (p, asked, got) in join_all(loads).await {
-                if self.backend.get_untracked() != backend {
-                    SCANNING.set(false);
-                    return;
-                }
-                if let Ok(remote) = got {
-                    let refs = remote.doc.references();
-                    let seen = Seen { version: p.version.clone(), refs: refs.clone() };
-                    if SESSIONS.with_borrow(|s| s.contains_key(&p.id)) {
-                        if !self.receive(&p.id, remote, asked) {
-                            continue; // Read again next time.
-                        }
-                    } else {
-                        self.set_refs(&p.id, refs);
-                    }
-                    SEEN.with_borrow_mut(|s| s.insert(p.id.clone(), seen));
-                }
-            }
-        }
-        if !todo.is_empty() && backend == Backend::Google {
-            SEEN.with_borrow(|s| store::set(REFS, s));
-        }
-        SCANNING.set(false);
+        spawn_local(self.save(old)); // Do not wait for the pause in typing.
     }
 
-    fn set_refs(self, id: &str, refs: Vec<String>) {
-        if self.refs.with_untracked(|r| r.get(id) != Some(&refs)) {
-            self.refs.update(|r| {
-                r.insert(id.into(), refs);
-            });
+    async fn show_book(self, book: Found, tab: Option<String>) {
+        self.close_book();
+        self.loading.set(true);
+        self.current.set(tab);
+        let id = book.id.clone();
+        self.book.set(Some(book));
+        let ok = self.fetch(&id).await;
+        if self.book_id() != id {
+            return; // Something else was opened meanwhile.
+        }
+        self.loading.set(false);
+        if !ok && self.tree.with_untracked(Tree::is_empty) {
+            self.close_book();
+            if self.account.with_untracked(|a| a.signed_in) {
+                self.dialog.set(Dialog::OpenDoc);
+            }
         }
     }
 
-    // ---- Documents ----
+    pub fn create_book(self, title: String) {
+        spawn_local(async move {
+            match self.backend.get_untracked().create_doc(&title).await {
+                Ok(b) => self.open_book(b, None),
+                Err(e) => self.problem(e),
+            }
+        });
+    }
 
-    pub fn open(self, id: &str) {
-        if self.current.get_untracked().as_deref() == Some(id) {
+    /// Reads the open doc again if it changed.
+    pub async fn refresh(self) {
+        let id = self.book_id();
+        if self.backend.get_untracked() != Backend::Google || id.is_empty() {
             return;
         }
-        self.current.set(Some(id.into()));
-        self.redraw.update(|n| *n += 1);
-        let id = id.to_string();
-        spawn_local(async move { self.fetch(&id).await });
-    }
-
-    /// The document on screen, once it has arrived.
-    pub fn document(self) -> Option<Doc> {
-        let id = self.current.get_untracked()?;
-        SESSIONS.with_borrow(|s| s.get(&id).map(|s| s.current.clone()))
-    }
-
-    async fn fetch(self, id: &str) {
-        let saves = saves(id);
-        match self.backend.get_untracked().load(id).await {
-            Ok(remote) => {
-                self.receive(id, remote, saves);
+        match self.backend.get_untracked().modified(&id).await {
+            Ok(stamp) => {
+                if shelf(&id, |s| s.modified != stamp) && self.fetch(&id).await {
+                    shelf(&id, |s| s.modified = stamp);
+                }
+                let trouble = matches!(self.status.get_untracked(), Status::Problem(_));
+                if trouble && self.unsaved() == 0 {
+                    self.status.set(Status::Saved);
+                }
             }
             Err(e) => self.problem(e),
         }
     }
 
-    /// Takes in the document as the server has it, keeping local edits. `saves`
-    /// is the count from when it was asked for. Returns whether it was used.
-    fn receive(self, id: &str, remote: Remote, asked: u32) -> bool {
-        let saving = SESSIONS.with_borrow(|s| s.get(id).is_some_and(|s| s.saving));
-        if saving || saves(id) != asked {
-            return false; // Every save reads the document back itself.
-        }
-        let (redraw, save, refs) = SESSIONS.with_borrow_mut(|all| {
-            let fresh = !all.contains_key(id);
-            let s = all.entry(id.into()).or_insert_with(|| {
-                let draft = store::get::<Draft>(&format!("{DRAFT}{id}"));
-                let (base, current) = match draft {
-                    Some(d) => (d.base, d.current),
-                    None => (remote.doc.clone(), remote.doc.clone()),
-                };
-                Session { base, current, revision: None, saving: false, saves: 0, edits: 0 }
-            });
-            let redraw = s.take(remote) || fresh;
-            (redraw, s.base != s.current, s.current.references())
-        });
-        self.set_refs(id, refs);
-        if redraw {
-            self.redraw_if_open(id);
-        }
-        if save {
-            self.save_soon(id);
-        }
-        true
-    }
-
-    fn redraw_if_open(self, id: &str) {
-        if self.current.get_untracked().as_deref() == Some(id) {
-            self.redraw.update(|n| *n += 1);
-        }
-    }
-
-    pub fn edited(self, doc: Doc) {
-        let Some(id) = self.current.get_untracked() else { return };
-        self.set_refs(&id, doc.references());
-        let dirty = SESSIONS.with_borrow_mut(|all| {
-            let Some(s) = all.get_mut(&id) else { return false };
-            if s.current == doc {
-                return false;
+    async fn fetch(self, id: &str) -> bool {
+        for _ in 0..40 {
+            let asked = shelf(id, |s| s.epoch);
+            match self.backend.get_untracked().load(id).await {
+                Ok(book) => {
+                    if shelf(id, |s| !s.saving && s.epoch == asked) {
+                        self.receive(book);
+                        return true;
+                    }
+                }
+                Err(e) => {
+                    self.problem(e);
+                    return false;
+                }
             }
-            s.current = doc;
-            s.keep_draft(&id);
-            true
+            TimeoutFuture::new(200).await;
+        }
+        false
+    }
+
+    /// Takes in a book as the server has it, keeping local edits.
+    fn receive(self, book: Book) {
+        let id = book.id.clone();
+        let (changed, refs, dirty, settled) = shelf(&id, |s| {
+            s.revision = book.revision;
+            s.sessions.retain(|tab, _| book.tabs.iter().any(|(p, _)| p.id == *tab));
+            let mut changed = vec![];
+            let mut refs = HashMap::new();
+            for (page, doc) in &book.tabs {
+                let mut fresh = false;
+                let session = s.sessions.entry(page.id.clone()).or_insert_with(|| {
+                    fresh = true;
+                    match store::get::<Draft>(&draft_key(&id, &page.id)) {
+                        Some(d) => Session { base: d.base, current: d.current },
+                        None => Session { base: doc.clone(), current: doc.clone() },
+                    }
+                });
+                if session.take(doc.clone()) || fresh {
+                    changed.push(page.id.clone());
+                }
+                session.keep_draft(&id, &page.id);
+                refs.insert(page.id.clone(), session.current.references(&id));
+            }
+            (changed, refs, s.is_dirty(), s.pending == 0)
         });
+        if self.book_id() == id {
+            if self.refs.with_untracked(|r| *r != refs) {
+                self.refs.set(refs);
+            }
+            if settled {
+                let tree = Tree::new(book.tabs.into_iter().map(|t| t.0));
+                if self.tree.with_untracked(|t| *t != tree) {
+                    self.tree.set(tree);
+                }
+                let here = self.current.get_untracked();
+                let there = |t: &Tree| here.as_ref().is_some_and(|c| t.get(c).is_some());
+                if !self.tree.with_untracked(there) {
+                    let first = self.tree.with_untracked(|t| t.children(None).first().cloned());
+                    self.current.set(first);
+                }
+            }
+            if self.book.with_untracked(|b| b.as_ref().is_some_and(|b| b.title != book.title)) {
+                self.book.set(Some(Found { id: id.clone(), title: book.title }));
+            }
+            if self.current.with_untracked(|c| c.as_ref().is_some_and(|c| changed.contains(c))) {
+                self.redraw.update(|n| *n += 1);
+            }
+        }
         if dirty {
             self.save_soon(&id);
         }
     }
 
-    fn save_soon(self, id: &str) {
+    // ---- Text ----
+
+    pub fn open(self, id: &str) {
+        if self.current.get_untracked().as_deref() != Some(id) {
+            self.current.set(Some(id.into()));
+        }
+    }
+
+    /// The document on screen, once it has arrived.
+    pub fn document(self) -> Option<Doc> {
+        let tab = self.current.get_untracked()?;
+        shelf(&self.book_id(), |s| s.sessions.get(&tab).map(|s| s.current.clone()))
+    }
+
+    pub fn edited(self, doc: Doc) {
+        let (book, Some(tab)) = (self.book_id(), self.current.get_untracked()) else { return };
+        let refs = doc.references(&book);
+        if self.refs.with_untracked(|r| r.get(&tab) != Some(&refs)) {
+            self.refs.update(|r| {
+                r.insert(tab.clone(), refs);
+            });
+        }
+        let dirty = shelf(&book, |s| {
+            let Some(s) = s.sessions.get_mut(&tab) else { return false };
+            if s.current == doc {
+                return false;
+            }
+            s.current = doc;
+            s.keep_draft(&book, &tab);
+            true
+        });
+        if dirty {
+            self.save_soon(&book);
+        }
+    }
+
+    fn unsaved(self) -> usize {
+        SHELVES.with_borrow(|s| s.values().filter(|s| s.is_dirty()).count())
+    }
+
+    fn save_soon(self, book: &str) {
         self.status.set(Status::Saving);
-        let id = id.to_string();
-        let edits = SESSIONS.with_borrow_mut(|all| {
-            all.get_mut(&id).map(|s| {
-                s.edits += 1;
-                s.edits
-            })
+        let book = book.to_string();
+        let edits = shelf(&book, |s| {
+            s.edits += 1;
+            s.edits
         });
         spawn_local(async move {
             TimeoutFuture::new(SAVE_AFTER).await;
-            let latest = SESSIONS.with_borrow(|all| all.get(&id).map(|s| s.edits));
-            if latest == edits {
-                self.save(id).await;
+            if shelf(&book, |s| s.edits) == edits {
+                self.save(book).await;
             }
         });
     }
 
-    async fn save(self, id: String) {
+    /// Writes every changed tab of a book, one after the other.
+    async fn save(self, book: String) {
         let backend = self.backend.get_untracked();
         loop {
-            let work = SESSIONS.with_borrow_mut(|all| {
-                let s = all.get_mut(&id)?;
-                if s.saving || s.base == s.current {
+            let work = shelf(&book, |s| {
+                if s.saving {
                     return None;
                 }
+                let (tab, session) = s.sessions.iter().find(|(_, s)| s.base != s.current)?;
+                let work = (tab.clone(), session.base.clone(), session.current.clone(), s.revision.clone());
                 s.saving = true;
-                s.saves += 1;
-                Some((s.base.clone(), s.current.clone(), s.revision.clone()))
+                s.epoch += 1;
+                Some(work)
             });
-            let Some((base, target, revision)) = work else { break };
-            let result = backend.save(&id, &base, &target, revision.as_deref()).await;
-            let (redraw, failed) = SESSIONS.with_borrow_mut(|all| {
-                let Some(s) = all.get_mut(&id) else { return (false, None) };
+            let Some((tab, base, target, revision)) = work else { break };
+            let result = backend.save(&book, &tab, &base, &target, revision.as_deref()).await;
+            shelf(&book, |s| {
                 s.saving = false;
-                s.saves += 1;
-                let out = match result {
-                    Ok(remote) => {
+                s.epoch += 1;
+                if result.is_ok() {
+                    if let Some(s) = s.sessions.get_mut(&tab) {
                         s.base = target; // What the server was asked to become.
-                        (s.take(remote), None)
                     }
-                    Err(Error::Conflict(remote)) => (s.take(*remote), None),
-                    Err(e) => (false, Some(e)),
-                };
-                s.keep_draft(&id);
-                out
-            });
-            if redraw {
-                self.redraw_if_open(&id);
-            }
-            if let Some(e) = failed {
-                let retry = matches!(e, Error::Offline);
-                self.problem(e);
-                if retry {
-                    TimeoutFuture::new(10_000).await;
-                    continue;
                 }
-                return;
+            });
+            match result {
+                Ok(b) => self.receive(b),
+                Err(Error::Conflict(b)) => self.receive(*b),
+                Err(e) => {
+                    let retry = matches!(e, Error::Offline);
+                    self.problem(e);
+                    if !retry {
+                        return;
+                    }
+                    TimeoutFuture::new(10_000).await;
+                }
             }
         }
         if self.unsaved() == 0 {
@@ -446,19 +457,33 @@ impl App {
 
     // ---- Pages ----
 
+    /// Runs a change to the tabs themselves, then reads the book back.
+    async fn restructure<T>(self, book: &str, change: impl Future<Output = Result<T, Error>>) -> Option<T> {
+        shelf(book, |s| {
+            s.pending += 1;
+            s.epoch += 1;
+        });
+        let result = change.await;
+        shelf(book, |s| {
+            s.pending -= 1;
+            s.epoch += 1;
+        });
+        let failure = result.as_ref().err().map(ToString::to_string);
+        self.fetch(book).await;
+        if let Some(e) = failure {
+            self.problem(e); // After the read, which put the tree right.
+        }
+        result.ok()
+    }
+
     pub fn create(self, title: String, parent: Option<String>, then: impl FnOnce(Page) + 'static) {
-        let order = self.tree.with_untracked(|t| t.order_at(parent.as_deref(), usize::MAX, None));
+        let book = self.book_id();
+        let index = self.tree.with_untracked(|t| t.children(parent.as_deref()).len());
         spawn_local(async move {
-            changed_here();
-            match self.backend.get_untracked().create(&title, parent.as_deref(), order).await {
-                Ok(p) => {
-                    changed_here();
-                    let until = js_sys::Date::now() + 90_000.0;
-                    RECENT.with_borrow_mut(|r| r.insert(p.id.clone(), (until, Some(p.clone()))));
-                    self.tree.update(|t| t.insert(p.clone()));
-                    then(p);
-                }
-                Err(e) => self.problem(e),
+            let backend = self.backend.get_untracked();
+            let made = self.restructure(&book, backend.add(&book, &title, parent.as_deref(), index)).await;
+            if let Some(p) = made.and_then(|id| self.tree.with_untracked(|t| t.get(&id).cloned())) {
+                then(p);
             }
         });
     }
@@ -473,16 +498,6 @@ impl App {
         });
     }
 
-    fn update_page(self, id: &str, f: impl Fn(&mut Page)) {
-        changed_here();
-        self.tree.update(|t| t.update(id, &f));
-        RECENT.with_borrow_mut(|r| {
-            if let Some((_, Some(p))) = r.get_mut(id) {
-                f(p);
-            }
-        });
-    }
-
     pub fn rename(self, id: String, title: String) {
         let title = match title.trim() {
             "" => "Untitled".to_string(),
@@ -491,73 +506,73 @@ impl App {
         if self.tree.with_untracked(|t| t.get(&id).is_none_or(|p| p.title == title)) {
             return;
         }
-        self.update_page(&id, |p| p.title = title.clone());
+        self.tree.update(|t| t.update(&id, |p| p.title = title.clone()));
+        let book = self.book_id();
         spawn_local(async move {
-            if let Err(e) = self.backend.get_untracked().rename(&id, &title).await {
-                self.problem(e);
-            }
-            changed_here();
+            let backend = self.backend.get_untracked();
+            self.restructure(&book, backend.rename(&book, &id, &title)).await;
         });
     }
 
-    /// Puts a page at `index` among the children of `parent`.
+    /// Puts a page at `index` among the children of `parent`, counted without
+    /// the page itself.
     pub fn place(self, id: String, parent: Option<String>, index: usize) {
         if !self.tree.with_untracked(|t| t.can_move(&id, parent.as_deref())) {
             return;
         }
+        let siblings = |t: &Tree| t.children(parent.as_deref()).iter().filter(|c| **c != id).count();
+        let index = index.min(self.tree.with_untracked(siblings));
+        let was = self.tree.with_untracked(|t| t.children(parent.as_deref()).iter().position(|c| *c == id));
+        if was == Some(index) {
+            return;
+        }
         let order = self.tree.with_untracked(|t| t.order_at(parent.as_deref(), index, Some(&id)));
-        self.store_place(id, parent, order);
-    }
-
-    fn store_place(self, id: String, parent: Option<String>, order: f64) {
-        self.update_page(&id, |p| (p.parent, p.order) = (parent.clone(), order));
+        self.tree.update(|t| t.update(&id, |p| (p.parent, p.order) = (parent.clone(), order)));
+        let book = self.book_id();
         spawn_local(async move {
-            if let Err(e) = self.backend.get_untracked().place(&id, parent.as_deref(), order).await {
-                self.problem(e);
+            let backend = self.backend.get_untracked();
+            let landed = || {
+                self.tree.with_untracked(|t| t.children(parent.as_deref()).iter().position(|c| *c == id))
+            };
+            let busy = || shelf(&book, |s| s.pending > 0) || self.book_id() != book;
+            let to = parent.as_deref();
+            if self.restructure(&book, backend.place(&book, &id, to, index)).await.is_none() || busy() {
+                return;
             }
-            changed_here();
-        });
-    }
-
-    pub fn delete(self, id: String) {
-        spawn_local(async move {
-            if let Err(e) = self.backend.get_untracked().trash(&id).await {
-                return self.problem(e);
-            }
-            changed_here();
-            let until = js_sys::Date::now() + 90_000.0;
-            RECENT.with_borrow_mut(|r| r.insert(id.clone(), (until, None)));
-            SESSIONS.with_borrow_mut(|s| s.remove(&id));
-            store::remove(&format!("{DRAFT}{id}"));
-            let next = self.tree.with_untracked(|t| t.parent(&id).map(String::from));
-            let mut moved = vec![];
-            self.tree.update(|t| moved = t.remove(&id));
-            for p in moved {
-                self.store_place(p.id, p.parent, p.order);
-            }
-            self.refs.update(|r| {
-                r.remove(&id);
-            });
-            if self.current.get_untracked().as_deref() == Some(id.as_str()) {
-                let next = next.or_else(|| self.tree.with_untracked(|t| t.walk().first().map(|w| w.0.clone())));
-                match next {
-                    Some(n) => self.open(&n),
-                    None => self.current.set(None),
+            // Google does not say whether the index counts the tab that is
+            // moving. When it does, moving down lands one short.
+            if was.is_some_and(|w| w < index) && landed().is_some_and(|l| l + 1 == index) {
+                let again = self.restructure(&book, backend.place(&book, &id, to, index + 1)).await;
+                if again.is_none() || busy() {
+                    return;
                 }
             }
+            if landed() != Some(index) {
+                self.problem("Google Docs kept this tab where it was.");
+            }
         });
     }
 
-    /// Makes pages out of docs that already exist.
-    pub fn adopt(self, found: Found) {
-        let order = self.tree.with_untracked(|t| t.order_at(None, usize::MAX, None));
-        let page = Page { id: found.id, title: found.title, parent: None, order, version: String::new() };
-        let until = js_sys::Date::now() + 90_000.0;
-        RECENT.with_borrow_mut(|r| r.insert(page.id.clone(), (until, Some(page.clone()))));
-        let id = page.id.clone();
-        self.tree.update(|t| t.insert(page));
-        self.store_place(id, None, order);
-        spawn_local(self.scan());
+    /// Deletes a page with everything inside it.
+    pub fn delete(self, id: String) {
+        let gone = self.tree.with_untracked(|t| t.clone().remove(&id));
+        if gone.len() >= self.tree.with_untracked(Tree::len) {
+            return self.problem("A Google Doc needs at least one tab.");
+        }
+        let book = self.book_id();
+        let here = self.current.with_untracked(|c| c.as_ref().is_some_and(|c| gone.contains(c)));
+        let up = self.tree.with_untracked(|t| t.parent(&id).map(String::from));
+        spawn_local(async move {
+            let backend = self.backend.get_untracked();
+            if self.restructure(&book, backend.delete(&book, &id)).await.is_none() {
+                return;
+            }
+            gone.iter().for_each(|t| store::remove(&draft_key(&book, t)));
+            // The first page is shown by now. The one it was in is closer.
+            if let Some(up) = up.filter(|_| here) {
+                self.open(&up);
+            }
+        });
     }
 
     /// Pages that point at this one.
@@ -609,13 +624,11 @@ impl App {
         let account = shell::sign_in(client, all_docs).await?;
         self.account.set(account);
         google::forget();
-        if self.backend.get_untracked() == Backend::Google && !self.tree.with_untracked(Tree::is_empty) {
+        if self.backend.get_untracked() == Backend::Google && self.book.with_untracked(Option::is_some) {
             // Signed in again halfway: carry on where it stopped.
+            let books: Vec<String> = SHELVES.with_borrow(|s| s.keys().cloned().collect());
             self.status.set(Status::Saving);
-            let ids: HashSet<String> = SESSIONS.with_borrow(|s| s.keys().cloned().collect());
-            for id in ids {
-                spawn_local(self.save(id));
-            }
+            books.into_iter().for_each(|b| spawn_local(self.save(b)));
         } else {
             self.backend.set(Backend::Google);
             self.start().await;
@@ -631,50 +644,36 @@ impl App {
             google::forget();
             self.account.update(|a| a.signed_in = false);
             self.backend.set(Backend::Sample);
-            SESSIONS.with_borrow_mut(|s| s.clear());
+            SHELVES.with_borrow_mut(HashMap::clear);
+            store::remove(LAST);
             self.start().await;
         });
     }
 }
 
+impl Shelf {
+    fn is_dirty(&self) -> bool {
+        self.sessions.values().any(|s| s.base != s.current)
+    }
+}
+
 impl Session {
     /// Returns whether what is on screen changed.
-    fn take(&mut self, remote: Remote) -> bool {
-        let merged = merge(&self.base, &self.current, &remote.doc);
-        self.base = remote.doc;
-        self.revision = remote.revision;
+    fn take(&mut self, theirs: Doc) -> bool {
+        let merged = merge(&self.base, &self.current, &theirs);
+        self.base = theirs;
         let changed = merged != self.current;
         // Even without a change this refreshes image addresses.
         self.current = merged;
         changed
     }
 
-    fn keep_draft(&self, id: &str) {
-        let key = format!("{DRAFT}{id}");
+    fn keep_draft(&self, book: &str, tab: &str) {
+        let key = draft_key(book, tab);
         if self.base == self.current {
             store::remove(&key);
         } else {
             store::set(&key, &Draft { base: self.base.clone(), current: self.current.clone() });
         }
     }
-}
-
-/// Runs a handful of futures at once.
-async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-    use std::task::Poll;
-    let mut slots: Vec<_> = futures.into_iter().map(|f| (Box::pin(f), None)).collect();
-    std::future::poll_fn(|cx| {
-        let mut waiting = false;
-        for (f, out) in &mut slots {
-            if out.is_none() {
-                match f.as_mut().poll(cx) {
-                    Poll::Ready(v) => *out = Some(v),
-                    Poll::Pending => waiting = true,
-                }
-            }
-        }
-        if waiting { Poll::Pending } else { Poll::Ready(()) }
-    })
-    .await;
-    slots.into_iter().filter_map(|(_, out)| out).collect()
 }

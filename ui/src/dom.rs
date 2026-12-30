@@ -41,7 +41,8 @@ fn list_from(name: &str) -> Option<ListKind> {
     })
 }
 
-pub fn render(doc: &Doc, tree: &Tree) -> String {
+/// `book` is the doc that the pages in `tree` are tabs of.
+pub fn render(doc: &Doc, tree: &Tree, book: &str) -> String {
     let mut h = String::new();
     for b in &doc.blocks {
         match b {
@@ -81,7 +82,7 @@ pub fn render(doc: &Doc, tree: &Tree) -> String {
                 for i in &p.inlines {
                     match i {
                         Inline::Text { text, style } => {
-                            run(&mut h, text, style, tree);
+                            run(&mut h, text, style, tree, book);
                             filler = text.ends_with('\u{b}');
                         }
                         Inline::Atom(a) => {
@@ -97,8 +98,8 @@ pub fn render(doc: &Doc, tree: &Tree) -> String {
     h
 }
 
-fn link_attrs(url: &str, shown: &str, tree: &Tree) -> String {
-    let page = doc_id(url).and_then(|id| tree.get(id));
+fn link_attrs(url: &str, shown: &str, tree: &Tree, book: &str) -> String {
+    let page = tab_id(url, book).and_then(|id| tree.get(id));
     let class = if page.is_some() { "ref" } else { "ext" };
     // The link's words belong to the doc; say so when the page was renamed.
     let title = match page {
@@ -109,10 +110,10 @@ fn link_attrs(url: &str, shown: &str, tree: &Tree) -> String {
     format!(r#"class="{class}" href="{}" title="{}""#, escape(url), escape(title))
 }
 
-fn run(h: &mut String, text: &str, s: &Style, tree: &Tree) {
+fn run(h: &mut String, text: &str, s: &Style, tree: &Tree, book: &str) {
     let mut close = vec![];
     if let Some(url) = &s.link {
-        let _ = write!(h, "<a {}>", link_attrs(url, text, tree));
+        let _ = write!(h, "<a {}>", link_attrs(url, text, tree, book));
         close.push("</a>");
     }
     for (on, open, end) in [
@@ -362,20 +363,21 @@ pub fn caret_range(root: &Node, at: usize) -> Option<Range> {
 }
 
 /// Turns pasted HTML, from Google Docs or anywhere else, into blocks.
-pub fn from_html(html: &str) -> Option<Doc> {
+/// `keep` says which links inside a doc still lead somewhere here.
+pub fn from_html(html: &str, keep: impl Fn(&str) -> bool + 'static) -> Option<Doc> {
     let parsed = web_sys::DomParser::new().ok()?.parse_from_string(html, web_sys::SupportedType::TextHtml).ok()?;
-    let mut p = Paste::default();
+    let mut p = Paste { cells: vec![], open: false, depth: 0, keep: Box::new(keep) };
     p.walk(&parsed.body()?.into(), &Style::default(), ParaStyle::default());
     p.flush(ParaStyle::default());
     let doc = Doc::from_cells(p.cells);
     (!doc.blocks.is_empty()).then_some(doc)
 }
 
-#[derive(Default)]
 struct Paste {
     cells: Vec<Cell>,
     open: bool,
     depth: u8,
+    keep: Box<dyn Fn(&str) -> bool>,
 }
 
 impl Paste {
@@ -416,7 +418,7 @@ impl Paste {
             "U" => s.underline = true,
             "S" | "STRIKE" | "DEL" => s.strike = true,
             "CODE" | "PRE" => s.code = true,
-            "A" => s.link = e.get_attribute("href").filter(|h| h.starts_with("http")),
+            "A" => s.link = e.get_attribute("href").filter(|h| h.starts_with("http") || (self.keep)(h)),
             _ => {}
         }
         // Google Docs puts its formatting in inline styles, "bold: no" included.

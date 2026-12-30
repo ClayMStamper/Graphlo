@@ -100,7 +100,7 @@ impl Editor {
 
     fn draw(self, doc: &Doc, sel: Option<Sel>) {
         let Some(el) = self.el() else { return };
-        el.set_inner_html(&self.app.tree.with_untracked(|t| dom::render(doc, t)));
+        el.set_inner_html(&self.app.tree.with_untracked(|t| dom::render(doc, t, &self.app.book_id())));
         if let Some((a, b)) = sel {
             let _ = el.focus();
             dom::select(&el, a, b);
@@ -110,8 +110,8 @@ impl Editor {
     /// Shows the document that the app holds now.
     fn show(self, doc: Option<Doc>, fresh: bool) {
         let Some(el) = self.el() else { return };
-        self.mention.set(None);
         let Some(doc) = doc else {
+            self.mention.set(None);
             el.set_inner_html("");
             self.with_history(|h| *h = History::default());
             return;
@@ -121,6 +121,12 @@ impl Editor {
             .map(|(old, (a, b))| (follow(&old, &doc, a), follow(&old, &doc, b)));
         self.draw(&doc, sel);
         self.with_history(|h| *h = History { now: Some((doc, sel.unwrap_or((0, 0)))), ..Default::default() });
+        // Someone else's edit is no reason to close the list of pages.
+        if sel.is_some() {
+            self.watch_mention();
+        } else {
+            self.mention.set(None);
+        }
     }
 
     /// Records a new state of the document. `step` starts a new undo step even
@@ -406,12 +412,13 @@ impl Editor {
         let Some(m) = self.mention.get_untracked() else { return };
         self.mention.set(None);
         let refer = move |p: &Page| {
-            let mut new = link_cells(&p.title, &doc_url(&p.id));
+            let mut new = link_cells(&p.title, &tab_link(&p.id));
             new.push(Cell::Ch(' ', Style::default()));
-            self.change(|cells, _| {
-                let to = m.to.min(cells.len() - 1);
-                let end = m.from + new.len();
-                cells.splice(m.from.min(to)..to, new);
+            self.change(|cells, sel| {
+                // Making a page takes a moment, and the text may have moved.
+                let Some(from) = typed(cells, &m) else { return sel };
+                let end = from + new.len();
+                cells.splice(from..from + (m.to - m.from), new);
                 (end, end)
             });
         };
@@ -513,14 +520,22 @@ impl Editor {
         let url = text.trim();
         if !url.contains(char::is_whitespace) && url.starts_with("http") {
             // A link to a page becomes a reference that shows its title.
-            let title = doc_id(url).and_then(|id| self.app.tree.with_untracked(|t| t.get(id).map(|p| p.title.clone())));
-            if title.is_none() && self.read().is_some_and(|(_, (a, b))| a != b) {
+            let page = tab_id(url, &self.app.book_id())
+                .and_then(|id| self.app.tree.with_untracked(|t| t.get(id).cloned()));
+            if let Some(p) = page {
+                return self.insert(link_cells(&p.title, &tab_link(&p.id)));
+            }
+            if self.read().is_some_and(|(_, (a, b))| a != b) {
                 return self.set_link(Some(url.into()));
             }
-            return self.insert(link_cells(title.as_deref().unwrap_or(url), url));
+            return self.insert(link_cells(url, url));
         }
         let html = data.get_data("text/html").unwrap_or_default();
-        let doc = dom::from_html(&html).unwrap_or_else(|| Doc {
+        let doc = dom::from_html(&html, move |l| {
+            let book = self.app.book_id();
+            l.starts_with('#')
+                && tab_id(l, &book).is_some_and(|id| self.app.tree.with_untracked(|t| t.get(id).is_some()))
+        }).unwrap_or_else(|| Doc {
             blocks: text
                 .replace("\r\n", "\n")
                 .split('\n')
@@ -574,8 +589,11 @@ impl Editor {
 }
 
 pub fn go_to(app: App, url: &str) {
-    match doc_id(url).filter(|id| app.tree.with_untracked(|t| t.get(id).is_some())) {
+    let book = app.book_id();
+    match tab_id(url, &book).filter(|id| app.tree.with_untracked(|t| t.get(id).is_some())) {
         Some(id) => app.open(id),
+        // The rest of what is inside a doc only Google Docs can show.
+        None if url.starts_with('#') => shell::open_url(&doc_url(&book)),
         None => shell::open_url(url),
     }
 }
@@ -583,6 +601,19 @@ pub fn go_to(app: App, url: &str) {
 fn link_cells(text: &str, url: &str) -> Vec<Cell> {
     let style = Style { link: Some(url.into()), ..Default::default() };
     text.chars().map(|c| Cell::Ch(c, style.clone())).collect()
+}
+
+/// Where the `@name` that `m` is about is now: the nearest one to where it was.
+fn typed(cells: &[Cell], m: &Mention) -> Option<usize> {
+    let len = m.to - m.from;
+    let same = |at: usize| {
+        let text: Option<String> = cells[at..at + len]
+            .iter()
+            .map(|c| if let Cell::Ch(c, _) = c { Some(*c) } else { None })
+            .collect();
+        text.is_some_and(|t| t == format!("@{}", m.query) || t == format!("[[{}", m.query) || t.ends_with("]]"))
+    };
+    (0..(cells.len() + 1).saturating_sub(len)).filter(|&i| same(i)).min_by_key(|i| i.abs_diff(m.from))
 }
 
 /// Replaces a range, but never the images and tables in it.
@@ -642,7 +673,7 @@ pub fn EditorView(editor: Editor) -> impl IntoView {
             aria-multiline="true"
             aria-label="Page text"
             spellcheck="true"
-            on:input=move |ev| editor.on_input(ev.into())
+            on:input=move |ev| editor.on_input(ev)
             on:keydown=move |ev| editor.on_key(ev)
             on:paste=move |ev| editor.on_paste(ev.into())
             on:drop=move |ev| ev.prevent_default()

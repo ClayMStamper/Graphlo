@@ -18,10 +18,3 @@ pub fn remove(key: &str) {
         let _ = s.remove_item(key);
     }
 }
-pub fn keys(prefix: &str) -> Vec<String> {
-    let Some(s) = storage() else { return vec![] };
-    (0..s.length().unwrap_or(0))
-        .filter_map(|i| s.key(i).ok().flatten())
-        .filter(|k| k.starts_with(prefix))
-        .collect()
-}

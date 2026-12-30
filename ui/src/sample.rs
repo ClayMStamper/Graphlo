@@ -1,19 +1,20 @@
-//! A workspace to try Graphlo with before connecting Google. It lives in this
-//! browser's storage and is never sent anywhere.
+//! A doc to try Graphlo with before connecting Google. It lives on this
+//! computer and is never sent anywhere.
 
+use crate::backend::Found;
 use crate::store;
 use graphlo_core::doc::*;
-use graphlo_core::gdoc::Remote;
-use graphlo_core::tree::Page;
+use graphlo_core::gdoc::Book;
+use graphlo_core::tree::{Page, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-const KEY: &str = "graphlo.sample";
+const KEY: &str = "graphlo.sample.tabs";
+const ID: &str = "sample";
+const TITLE: &str = "Household";
 
 #[derive(Serialize, Deserialize, Default)]
 struct Data {
-    pages: Vec<Page>,
-    docs: BTreeMap<String, Doc>,
+    tabs: Vec<(Page, Doc)>,
     next: u32,
 }
 
@@ -30,50 +31,55 @@ fn change<T>(f: impl FnOnce(&mut Data) -> T) -> T {
     store::set(KEY, &d);
     out
 }
-
-pub fn pages() -> Vec<Page> {
-    data().pages
+fn tree(d: &Data) -> Tree {
+    Tree::new(d.tabs.iter().map(|t| t.0.clone()))
 }
-pub fn create(title: &str, parent: Option<&str>, order: f64) -> Page {
+
+pub fn found() -> Found {
+    Found { id: ID.into(), title: TITLE.into() }
+}
+pub fn load() -> Book {
+    Book { id: ID.into(), title: TITLE.into(), revision: None, tabs: data().tabs }
+}
+pub fn save(tab: &str, doc: &Doc) -> Book {
+    change(|d| {
+        if let Some(t) = d.tabs.iter_mut().find(|t| t.0.id == tab) {
+            t.1 = doc.clone();
+        }
+    });
+    load()
+}
+pub fn add(title: &str, parent: Option<&str>) -> String {
     change(|d| {
         d.next += 1;
-        let p = Page {
-            id: format!("sample-new-{}", d.next),
-            title: title.into(),
-            parent: parent.map(Into::into),
-            order,
-            version: "0".into(),
-        };
-        d.pages.push(p.clone());
-        d.docs.insert(p.id.clone(), Doc::empty());
-        p
+        let id = format!("t.new{}", d.next);
+        let order = tree(d).order_at(parent, usize::MAX, None);
+        let page = Page { id: id.clone(), title: title.into(), parent: parent.map(Into::into), order, icon: None };
+        d.tabs.push((page, Doc::empty()));
+        id
     })
 }
-pub fn edit(id: &str, f: impl FnOnce(&mut Page)) {
-    change(|d| d.pages.iter_mut().find(|p| p.id == id).map(f));
+fn edit(tab: &str, f: impl FnOnce(&mut Page)) {
+    change(|d| d.tabs.iter_mut().find(|t| t.0.id == tab).map(|t| f(&mut t.0)));
 }
-pub fn trash(id: &str) {
+pub fn rename(tab: &str, title: &str) {
+    edit(tab, |p| p.title = title.into());
+}
+pub fn place(tab: &str, parent: Option<&str>, index: usize) {
+    let order = tree(&data()).order_at(parent, index, Some(tab));
+    edit(tab, |p| (p.parent, p.order) = (parent.map(Into::into), order));
+}
+pub fn delete(tab: &str) {
     change(|d| {
-        d.pages.retain(|p| p.id != id);
-        d.docs.remove(id);
-    })
-}
-pub fn load(id: &str) -> Option<Remote> {
-    Some(Remote { doc: data().docs.remove(id)?, revision: None })
-}
-pub fn save(id: &str, doc: &Doc) {
-    change(|d| {
-        d.docs.insert(id.into(), doc.clone());
-        if let Some(p) = d.pages.iter_mut().find(|p| p.id == id) {
-            p.version = format!("{}", p.version.parse::<u64>().unwrap_or(0) + 1);
-        }
+        let gone = tree(d).remove(tab);
+        d.tabs.retain(|t| !gone.contains(&t.0.id));
     })
 }
 
 /// `(id, parent, title, text)`. In the text, `[[id]]` points at a page and the
 /// usual Markdown marks start a heading or a list item.
 const SEED: &[(&str, &str, &str, &str)] = &[
-    ("start", "", "Start here", "Graphlo shows your Google Docs as pages that sit inside each other and point at each other.\n## Try it\n- Type @ to point at another page, like this: [[trips]]\n- Drag pages in the sidebar to nest them\n- Switch the graph between Hierarchy and References and watch it rearrange\n- Grab a node and throw it\n## When you are ready\nThis sample stays on your computer. Connect Google from the bottom of the sidebar to work on real docs."),
+    ("start", "", "Start here", "Graphlo opens a Google Doc and shows its tabs as pages that sit inside each other and point at each other.\n## Try it\n- Type @ to point at another page, like this: [[trips]]\n- Drag pages in the sidebar to nest them, or right-click one for more\n- Switch the graph between Hierarchy and References and watch it rearrange\n- Grab a node and throw it\n## When you are ready\nThis sample stays on your computer. Connect Google from the bottom of the sidebar to open a real doc."),
     ("trips", "", "Trips", "Everything about going places. Shared costs are tracked in [[budget]]."),
     ("lisbon", "trips", "Lisbon in May", "Four nights. Flights are booked, the rest is open.\n## Before leaving\n1. Go through the [[packing]]\n2. Check the [[passport]]\n3. Ask Sam about the cat, see [[cat]]\n## Food\nCompare with what worked in [[kyoto]]."),
     ("kyoto", "trips", "Kyoto, last autumn", "Best meals first. The dashi recipe came home with us: [[dashi]]."),
@@ -92,16 +98,16 @@ const SEED: &[(&str, &str, &str, &str)] = &[
 ];
 
 fn seed() -> Data {
-    let id = |s: &str| format!("sample-{s}");
+    let id = |s: &str| format!("t.{s}");
     let mut d = Data::default();
     for (i, (name, parent, title, text)) in SEED.iter().enumerate() {
-        d.pages.push(Page {
+        let page = Page {
             id: id(name),
             title: title.to_string(),
             parent: (!parent.is_empty()).then(|| id(parent)),
             order: i as f64,
-            version: "1".into(),
-        });
+            icon: None,
+        };
         let blocks = text
             .lines()
             .map(|line| {
@@ -120,14 +126,14 @@ fn seed() -> Data {
                     let (name, tail) = after.split_once("]]").expect("closed reference");
                     let title = SEED.iter().find(|s| s.0 == name).expect("known page").2;
                     p.push_text(before, Style::default());
-                    p.push_text(title, Style { link: Some(doc_url(&id(name))), ..Default::default() });
+                    p.push_text(title, Style { link: Some(tab_link(&id(name))), ..Default::default() });
                     rest = tail;
                 }
                 p.push_text(rest, Style::default());
                 Block::Para(p)
             })
             .collect();
-        d.docs.insert(id(name), Doc { blocks });
+        d.tabs.push((page, Doc { blocks }));
     }
     d
 }

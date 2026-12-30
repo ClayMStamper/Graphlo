@@ -1,4 +1,5 @@
 /target
+/secrets
 /ui/dist
 /src-tauri/gen
 node_modules

@@ -1,5 +1,4 @@
-//! The page hierarchy. Each page only stores its parent and a sort key, so
-//! moving one page never rewrites another.
+//! The page hierarchy, which is the hierarchy of tabs in the doc.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -10,8 +9,9 @@ pub struct Page {
     pub title: String,
     pub parent: Option<String>,
     pub order: f64,
-    /// Changes whenever the content does.
-    pub version: String,
+    /// The emoji that Google Docs shows in front of the tab.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -136,24 +136,19 @@ impl Tree {
             (Some(a), Some(b)) => (a + b) / 2.0,
         }
     }
-    /// Removes one page and returns the children that need a new parent, which
-    /// is the removed page's own.
-    pub fn remove(&mut self, id: &str) -> Vec<Page> {
-        let up = self.parent(id).map(String::from);
-        let kids = self.children(Some(id)).to_vec();
-        let order = self.get(id).map_or(0.0, |p| p.order);
-        self.pages.remove(id);
-        let n = kids.len() as f64;
-        let mut moved = vec![];
-        for (i, k) in kids.iter().enumerate() {
-            if let Some(p) = self.pages.get_mut(k) {
-                p.parent = up.clone();
-                p.order = order + i as f64 / (n * 1024.0);
-                moved.push(p.clone());
-            }
+    /// Removes a page with everything inside it, as Google Docs does, and
+    /// returns what went.
+    pub fn remove(&mut self, id: &str) -> Vec<String> {
+        let mut gone = vec![id.to_string()];
+        let mut i = 0;
+        while i < gone.len() {
+            let kids = self.children(Some(&gone[i])).to_vec();
+            gone.extend(kids);
+            i += 1;
         }
+        self.pages.retain(|id, _| !gone.contains(id));
         self.index();
-        moved
+        gone
     }
 
     /// Parent and child, for every nested page.

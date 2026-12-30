@@ -1,6 +1,7 @@
-//! Reads the JSON that `documents.get` returns.
+//! Reads the JSON that `documents.get` returns when asked for every tab.
 
 use crate::doc::*;
+use crate::tree::Page;
 use serde_json::Value;
 
 pub const CODE_FONT: &str = "Roboto Mono";
@@ -8,12 +9,46 @@ const CODE_FONTS: [&str; 7] = [
     CODE_FONT, "Courier New", "Consolas", "Source Code Pro", "Inconsolata", "Fira Code", "JetBrains Mono",
 ];
 
-pub struct Remote {
-    pub doc: Doc,
+/// A Google Doc: the workspace. Its tabs are the pages.
+#[derive(Clone, Debug, Default)]
+pub struct Book {
+    pub id: String,
+    pub title: String,
     pub revision: Option<String>,
+    pub tabs: Vec<(Page, Doc)>,
 }
 
-pub fn parse(json: &Value) -> Remote {
+pub fn parse_book(json: &Value) -> Book {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut tabs = vec![];
+    collect_tabs(&json["tabs"], None, &mut tabs);
+    Book {
+        id: text(&json["documentId"]),
+        title: text(&json["title"]),
+        revision: json["revisionId"].as_str().map(Into::into),
+        tabs,
+    }
+}
+
+fn collect_tabs(list: &Value, parent: Option<&str>, out: &mut Vec<(Page, Doc)>) {
+    for (i, t) in items(list).iter().enumerate() {
+        let p = &t["tabProperties"];
+        let Some(id) = p["tabId"].as_str() else { continue };
+        let page = Page {
+            id: id.into(),
+            title: p["title"].as_str().unwrap_or("").into(),
+            parent: parent.map(Into::into),
+            // The order they come in is the order they are shown in.
+            order: i as f64,
+            icon: p["iconEmoji"].as_str().filter(|e| !e.is_empty()).map(Into::into),
+        };
+        out.push((page, parse_tab(&t["documentTab"])));
+        collect_tabs(&t["childTabs"], Some(id), out);
+    }
+}
+
+/// The content of one tab.
+pub fn parse_tab(json: &Value) -> Doc {
     let mut blocks = vec![];
     for el in items(&json["body"]["content"]) {
         let (start, end) = span(el);
@@ -46,7 +81,7 @@ pub fn parse(json: &Value) -> Remote {
     if blocks.is_empty() {
         blocks = Doc::empty().blocks;
     }
-    Remote { doc: Doc { blocks }, revision: json["revisionId"].as_str().map(Into::into) }
+    Doc { blocks }
 }
 
 fn items(v: &Value) -> &[Value] {
@@ -125,7 +160,8 @@ fn link(l: &Value) -> Option<String> {
     }
     for (new, old, pre) in [("heading", "headingId", "heading"), ("bookmark", "bookmarkId", "bookmark")] {
         if let Some(id) = l[new]["id"].as_str().or(l[old].as_str()) {
-            return Some(format!("#{pre}={id}"));
+            let tab = l[new]["tabId"].as_str().map(|t| format!("&tab={t}")).unwrap_or_default();
+            return Some(format!("#{pre}={id}{tab}"));
         }
     }
     l["tabId"].as_str().map(|t| format!("#tab={t}"))
@@ -221,6 +257,7 @@ fn collect_links(v: &Value, out: &mut Vec<String>) {
             for (k, x) in o {
                 match (k.as_str(), x) {
                     ("url" | "uri", Value::String(s)) => out.push(s.clone()),
+                    ("link", x) if x.get("url").is_none() => out.extend(link(x)),
                     _ => collect_links(x, out),
                 }
             }

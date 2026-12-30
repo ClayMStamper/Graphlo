@@ -1,9 +1,8 @@
-//! Where pages live: Google Docs, or a sample workspace in this browser.
+//! Where docs live: at Google, or as a sample on this computer.
 
 use crate::{google, sample};
 use graphlo_core::doc::Doc;
-use graphlo_core::gdoc::Remote;
-use graphlo_core::tree::Page;
+use graphlo_core::gdoc::Book;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +11,7 @@ pub enum Backend {
     Google,
 }
 
+/// A Google Doc, by name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,
@@ -22,8 +22,8 @@ pub enum Error {
     SignedOut,
     Offline,
     Gone,
-    /// Someone else got there first. Holds the document as it is now.
-    Conflict(Box<Remote>),
+    /// Someone else got there first. Holds the doc as it is now.
+    Conflict(Box<Book>),
     Refused(u16, String),
     Other(String),
 }
@@ -45,56 +45,68 @@ impl fmt::Display for Error {
 type Res<T> = Result<T, Error>;
 
 impl Backend {
-    pub async fn pages(self) -> Res<Vec<Page>> {
+    pub async fn docs(self, words: &str) -> Res<Vec<Found>> {
         match self {
-            Backend::Google => google::pages().await,
-            Backend::Sample => Ok(sample::pages()),
+            Backend::Google => google::docs(words).await,
+            Backend::Sample => Ok(vec![sample::found()]),
         }
     }
-    pub async fn create(self, title: &str, parent: Option<&str>, order: f64) -> Res<Page> {
+    pub async fn create_doc(self, title: &str) -> Res<Found> {
         match self {
-            Backend::Google => google::create(title, parent, order).await,
-            Backend::Sample => Ok(sample::create(title, parent, order)),
+            Backend::Google => google::create_doc(title).await,
+            Backend::Sample => Err(Error::Other("Connect Google Docs to make new docs.".into())),
         }
     }
-    pub async fn rename(self, id: &str, title: &str) -> Res<()> {
+    /// Different whenever the doc has changed.
+    pub async fn modified(self, doc: &str) -> Res<String> {
         match self {
-            Backend::Google => google::rename(id, title).await,
-            Backend::Sample => Ok(sample::edit(id, |p| p.title = title.into())),
+            Backend::Google => google::modified(doc).await,
+            Backend::Sample => Ok(String::new()),
         }
     }
-    pub async fn place(self, id: &str, parent: Option<&str>, order: f64) -> Res<()> {
+    pub async fn load(self, doc: &str) -> Res<Book> {
         match self {
-            Backend::Google => google::place(id, parent, order).await,
+            Backend::Google => google::load(doc).await,
+            Backend::Sample => Ok(sample::load()),
+        }
+    }
+    pub async fn save(self, doc: &str, tab: &str, base: &Doc, target: &Doc, revision: Option<&str>) -> Res<Book> {
+        match self {
+            Backend::Google => google::save(doc, tab, base, target, revision).await,
+            Backend::Sample => Ok(sample::save(tab, target)),
+        }
+    }
+    /// Returns the new tab's id.
+    pub async fn add(self, doc: &str, title: &str, parent: Option<&str>, index: usize) -> Res<String> {
+        match self {
+            Backend::Google => google::add(doc, title, parent, index).await,
+            Backend::Sample => Ok(sample::add(title, parent)),
+        }
+    }
+    pub async fn rename(self, doc: &str, tab: &str, title: &str) -> Res<()> {
+        match self {
+            Backend::Google => google::rename(doc, tab, title).await,
             Backend::Sample => {
-                Ok(sample::edit(id, |p| (p.parent, p.order) = (parent.map(Into::into), order)))
+                sample::rename(tab, title);
+                Ok(())
             }
         }
     }
-    pub async fn trash(self, id: &str) -> Res<()> {
+    pub async fn place(self, doc: &str, tab: &str, parent: Option<&str>, index: usize) -> Res<()> {
         match self {
-            Backend::Google => google::trash(id).await,
-            Backend::Sample => Ok(sample::trash(id)),
-        }
-    }
-    pub async fn find(self, words: &str) -> Res<Vec<Found>> {
-        match self {
-            Backend::Google => google::find(words).await,
-            Backend::Sample => Ok(vec![]),
-        }
-    }
-    pub async fn load(self, id: &str) -> Res<Remote> {
-        match self {
-            Backend::Google => google::load(id).await,
-            Backend::Sample => sample::load(id).ok_or(Error::Gone),
-        }
-    }
-    pub async fn save(self, id: &str, base: &Doc, target: &Doc, revision: Option<&str>) -> Res<Remote> {
-        match self {
-            Backend::Google => google::save(id, base, target, revision).await,
+            Backend::Google => google::place(doc, tab, parent, index).await,
             Backend::Sample => {
-                sample::save(id, target);
-                Ok(Remote { doc: target.clone(), revision: None })
+                sample::place(tab, parent, index);
+                Ok(())
+            }
+        }
+    }
+    pub async fn delete(self, doc: &str, tab: &str) -> Res<()> {
+        match self {
+            Backend::Google => google::delete(doc, tab).await,
+            Backend::Sample => {
+                sample::delete(tab);
+                Ok(())
             }
         }
     }

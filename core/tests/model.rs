@@ -12,8 +12,7 @@ fn text_doc(lines: &[&str]) -> Doc {
 
 #[test]
 fn reads_a_google_doc() {
-    let r = gdoc::parse(&json!({
-        "revisionId": "r1",
+    let doc = gdoc::parse_tab(&json!({
         "lists": { "L": { "listProperties": { "nestingLevels": [
             { "glyphSymbol": "●" }, { "glyphType": "DECIMAL" }, { "glyphType": "GLYPH_TYPE_UNSPECIFIED" }
         ]}}},
@@ -24,7 +23,7 @@ fn reads_a_google_doc() {
                 "elements": [
                     { "startIndex": 1, "endIndex": 3, "textRun": { "content": "Hi", "textStyle": { "bold": true } } },
                     { "startIndex": 3, "endIndex": 4, "richLink": { "richLinkProperties": {
-                        "title": "Plan", "uri": "https://docs.google.com/document/d/chip/edit" } } },
+                        "title": "Plan", "uri": "https://docs.google.com/document/d/me/edit?tab=t.chip" } } },
                     { "startIndex": 4, "endIndex": 7, "textRun": { "content": "🦀\n", "textStyle": {} } }
                 ] } },
             { "startIndex": 7, "endIndex": 9, "paragraph": {
@@ -32,14 +31,13 @@ fn reads_a_google_doc() {
                 "elements": [{ "startIndex": 7, "endIndex": 9, "textRun": { "content": "a\n" } }] } },
             { "startIndex": 9, "endIndex": 20, "table": { "tableRows": [{ "tableCells": [
                 { "content": [{ "paragraph": { "elements": [{ "textRun": { "content": "cell\n",
-                    "textStyle": { "link": { "url": "https://docs.google.com/document/d/cell/edit" } } } }] } }] }
+                    "textStyle": { "link": { "tabId": "t.cell" } } } }] } }] }
             ] }] } },
             { "startIndex": 20, "endIndex": 21, "paragraph": {
                 "elements": [{ "startIndex": 20, "endIndex": 21, "textRun": { "content": "\n" } }] } }
         ]}
     }));
-    assert_eq!(r.revision.as_deref(), Some("r1"));
-    let b = &r.doc.blocks;
+    let b = &doc.blocks;
     assert_eq!(b.len(), 4);
     let Block::Para(h) = &b[0] else { panic!() };
     assert_eq!(h.style.kind, ParaKind::Heading(2));
@@ -49,41 +47,74 @@ fn reads_a_google_doc() {
     let Block::Opaque(t) = &b[2] else { panic!() };
     assert_eq!((t.rows[0][0].as_str(), t.len), ("cell", 11));
     // Lengths have to add up to the server's own indexes.
-    assert_eq!(1 + r.doc.cells().iter().map(Cell::len16).sum::<u32>(), 21);
-    assert_eq!(r.doc.references(), ["chip", "cell"]);
+    assert_eq!(1 + doc.cells().iter().map(Cell::len16).sum::<u32>(), 21);
+    assert_eq!(doc.references("me"), ["t.chip", "t.cell"]);
 }
 
 #[test]
-fn every_way_people_point_at_a_doc_counts_as_a_reference() {
+fn tabs_become_pages_with_the_same_hierarchy() {
+    let tab = |id: &str, title: &str, text: &str, kids: serde_json::Value| {
+        let end = 2 + text.len();
+        json!({
+            "tabProperties": { "tabId": id, "title": title },
+            "documentTab": { "body": { "content": [
+                { "endIndex": 1, "sectionBreak": {} },
+                { "startIndex": 1, "endIndex": end, "paragraph": { "elements": [
+                    { "startIndex": 1, "endIndex": end, "textRun": { "content": format!("{text}\n") } }] } }
+            ] } },
+            "childTabs": kids,
+        })
+    };
+    let mut json = json!({ "documentId": "D", "title": "Pattern Language", "revisionId": "r1", "tabs": [
+        tab("t.0", "Patterns", "all", json!([
+            tab("t.2", "Events", "e", json!([])),
+            tab("t.1", "Guilds", "g", json!([tab("t.3", "Ranks", "r", json!([]))])),
+        ])),
+        tab("t.4", "Deprecated", "old", json!([])),
+    ]});
+    json["tabs"][1]["tabProperties"]["iconEmoji"] = json!("🗑");
+    let book = gdoc::parse_book(&json);
+    assert_eq!((book.title.as_str(), book.revision.as_deref()), ("Pattern Language", Some("r1")));
+    assert_eq!(book.tabs[3].1.plain(), "r\n");
+    let t = Tree::new(book.tabs.into_iter().map(|t| t.0));
+    let names: Vec<_> = t.walk().into_iter().map(|(id, d)| (t.get(&id).unwrap().title.clone(), d)).collect();
+    let names: Vec<_> = names.iter().map(|(t, d)| (t.as_str(), *d)).collect();
+    assert_eq!(names, [("Patterns", 0), ("Events", 1), ("Guilds", 1), ("Ranks", 2), ("Deprecated", 0)]);
+    assert_eq!(t.get("t.4").unwrap().icon.as_deref(), Some("🗑"));
+}
+
+#[test]
+fn every_way_people_point_at_a_tab_counts_as_a_reference() {
     let linked = |url: &str| {
         let mut p = Para::default();
         p.push_text("any words", Style { link: Some(url.into()), ..Default::default() });
-        Doc { blocks: vec![Block::Para(p)] }.references()
+        Doc { blocks: vec![Block::Para(p)] }.references("a-B_9")
     };
     for url in [
-        "https://docs.google.com/document/d/a-B_9/edit",
-        "https://docs.google.com/document/d/a-B_9/edit?tab=t.0#heading=h.x",
-        "https://docs.google.com/document/u/0/d/a-B_9/edit?usp=sharing",
-        "https://docs.google.com/document/d/a-B_9",
-        "https://drive.google.com/file/d/a-B_9/view",
-        "https://drive.google.com/open?id=a-B_9",
+        "#tab=t.x",
+        "#heading=h.y&tab=t.x",
+        "#bookmark=b&tab=t.x",
+        "https://docs.google.com/document/d/a-B_9/edit?tab=t.x",
+        "https://docs.google.com/document/d/a-B_9/edit?tab=t.x#heading=h.y",
+        "https://docs.google.com/document/u/0/d/a-B_9/edit?usp=sharing&tab=t.x",
     ] {
-        assert_eq!(linked(url), ["a-B_9"], "{url}");
+        assert_eq!(linked(url), ["t.x"], "{url}");
     }
     for url in [
-        "https://example.com/document/d/a-B_9/edit",
-        "https://docs.google.com/spreadsheets/d/a-B_9/edit",
-        "https://docs.google.com/document/d/e/published/pub",
-        "#heading=h.x",
+        "https://docs.google.com/document/d/another/edit?tab=t.x",
+        "https://docs.google.com/document/d/a-B_9/edit",
+        "https://example.com/document/d/a-B_9/edit?tab=t.x",
+        "https://docs.google.com/spreadsheets/d/a-B_9/edit?tab=t.x",
+        "#heading=h.y",
     ] {
         assert!(linked(url).is_empty(), "{url}");
     }
     // Pasted as plain text, never turned into a link.
     let d = text_doc(&[
-        "see https://docs.google.com/document/d/one/edit, and (https://docs.google.com/document/d/two/edit).",
-        "again https://docs.google.com/document/d/one/edit",
+        "see https://docs.google.com/document/d/DOC/edit?tab=t.one, and (https://docs.google.com/document/d/DOC/edit?tab=t.two).",
+        "again https://docs.google.com/document/d/DOC/edit?tab=t.one",
     ]);
-    assert_eq!(d.references(), ["one", "two"]);
+    assert_eq!(d.references("DOC"), ["t.one", "t.two"]);
 }
 
 #[test]
@@ -133,7 +164,7 @@ fn the_caret_stays_in_its_words() {
 }
 
 fn page(id: &str, parent: Option<&str>, order: f64) -> Page {
-    Page { id: id.into(), title: id.into(), parent: parent.map(Into::into), order, version: String::new() }
+    Page { id: id.into(), title: id.into(), parent: parent.map(Into::into), order, icon: None }
 }
 fn shape(t: &Tree) -> String {
     t.walk().iter().map(|(id, d)| format!("{}{id} ", "-".repeat(*d))).collect::<String>().trim().into()
@@ -158,11 +189,10 @@ fn orphans_and_loops_stay_visible() {
 }
 
 #[test]
-fn deleting_a_page_moves_its_children_up() {
-    let mut t = Tree::new([page("a", None, 0.0), page("m", None, 1.0), page("z", None, 2.0), page("k", Some("m"), 0.0), page("l", Some("m"), 1.0)]);
-    let moved: Vec<_> = t.remove("m").into_iter().map(|p| p.id).collect();
-    assert_eq!(moved, ["k", "l"]);
-    assert_eq!(shape(&t), "a k l z");
+fn deleting_a_page_takes_what_is_inside_it() {
+    let mut t = Tree::new([page("a", None, 0.0), page("m", None, 1.0), page("k", Some("m"), 0.0), page("l", Some("k"), 1.0)]);
+    assert_eq!(t.remove("m"), ["m", "k", "l"]);
+    assert_eq!(shape(&t), "a");
 }
 
 fn ids(n: usize) -> Vec<String> {

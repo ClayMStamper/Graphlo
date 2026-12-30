@@ -265,11 +265,12 @@ impl Doc {
         Doc { blocks }
     }
 
-    /// The Google Docs this one points at, in order, without repeats.
-    pub fn references(&self) -> Vec<String> {
+    /// The tabs of the doc `home` that this one points at, in order, without
+    /// repeats.
+    pub fn references(&self, home: &str) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         let mut add = |url: &str| {
-            if let Some(id) = doc_id(url) {
+            if let Some(id) = tab_id(url, home) {
                 if !out.iter().any(|x| x == id) {
                     out.push(id.to_string());
                 }
@@ -322,6 +323,36 @@ pub fn bare_urls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '
 
 pub fn doc_url(id: &str) -> String {
     format!("https://docs.google.com/document/d/{id}/edit")
+}
+pub fn tab_url(doc: &str, tab: &str) -> String {
+    format!("{}?tab={tab}", doc_url(doc))
+}
+/// A link to a tab of the same doc, as Google Docs itself makes them. Links
+/// inside a doc have no address, so they are written `#kind=id` here.
+pub fn tab_link(tab: &str) -> String {
+    format!("#tab={tab}")
+}
+
+/// The tab a link leads to, for any way of pointing at a tab of the doc `home`:
+/// a link to the tab, to a heading or bookmark in it, or its web address.
+pub fn tab_id<'a>(link: &'a str, home: &str) -> Option<&'a str> {
+    let tail = match link.strip_prefix('#') {
+        Some(t) => t,
+        None if doc_id(link) == Some(home) => link.split_once('?')?.1,
+        None => return None,
+    };
+    param(tail, "tab")
+}
+/// The `?tab=` in the web address of a doc.
+pub fn web_tab(url: &str) -> Option<&str> {
+    param(url.split_once('?')?.1, "tab")
+}
+fn param<'a>(tail: &'a str, name: &str) -> Option<&'a str> {
+    tail.split(['&', '#'])
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim_end_matches([',', ';', ':', '!', '.']))
+        .filter(|v| !v.is_empty())
 }
 
 /// The file id in a Google Docs or Drive link.

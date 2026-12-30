@@ -35,7 +35,7 @@ pub fn Dialogs(editor: Editor) -> impl IntoView {
                 Dialog::None => ().into_any(),
                 Dialog::Search => view! { <Search /> }.into_any(),
                 Dialog::Connect => view! { <Connect /> }.into_any(),
-                Dialog::AddDocs => view! { <AddDocs /> }.into_any(),
+                Dialog::OpenDoc => view! { <OpenDoc /> }.into_any(),
                 Dialog::Delete(id) => view! { <Delete id /> }.into_any(),
                 Dialog::Link => view! { <Link editor /> }.into_any(),
             }}
@@ -122,7 +122,7 @@ fn Connect() -> impl IntoView {
     let change = RwSignal::new(!known);
     let id = RwSignal::new(String::new());
     let secret = RwSignal::new(String::new());
-    let all = RwSignal::new(app.account.with_untracked(|a| a.all_docs));
+    let all = RwSignal::new(app.account.with_untracked(|a| a.all_docs || !a.configured));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let submit = move |ev: web_sys::SubmitEvent| {
@@ -134,7 +134,9 @@ fn Connect() -> impl IntoView {
         error.set(None);
         spawn_local(async move {
             match app.sign_in(client, all.get_untracked()).await {
-                Ok(()) => app.dialog.set(Dialog::None),
+                // Signing in may have opened the list of docs already.
+                Ok(()) if app.dialog.get_untracked() == Dialog::Connect => app.dialog.set(Dialog::None),
+                Ok(()) => {}
                 Err(e) => {
                     let _ = error.try_set(Some(e));
                 }
@@ -210,7 +212,7 @@ fn Connect() -> impl IntoView {
                     <input type="radio" name="scope" prop:checked=move || all.get() on:change=move |_| all.set(true) />
                     <span>
                         "All my Google Drive files"
-                        <small>"Needed to add docs you already have, or that others put in the Graphlo folder"</small>
+                        <small>"Needed to open docs you already have"</small>
                     </span>
                 </label>
             </fieldset>
@@ -228,50 +230,61 @@ fn Connect() -> impl IntoView {
 }
 
 #[component]
-fn AddDocs() -> impl IntoView {
+fn OpenDoc() -> impl IntoView {
     let app = App::get();
     let words = RwSignal::new(String::new());
     let found = RwSignal::new(None::<Result<Vec<Found>, String>>);
     let input = NodeRef::new();
     focus_soon(input);
-    Effect::new(move || {
+    Effect::new(move |before: Option<()>| {
         let w = words.get();
         spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(250).await;
+            if before.is_some() {
+                gloo_timers::future::TimeoutFuture::new(250).await;
+            }
             if words.try_get_untracked().as_ref() != Some(&w) {
                 return;
             }
-            let got = app.backend.get_untracked().find(&w).await.map_err(|e| e.to_string());
+            let got = app.backend.get_untracked().docs(&w).await.map_err(|e| e.to_string());
             if words.try_get_untracked().as_ref() == Some(&w) {
                 found.set(Some(got));
             }
         });
     });
+    let make = move |_| {
+        let name = words.get_untracked().trim().to_string();
+        app.dialog.set(Dialog::None);
+        app.create_book(if name.is_empty() { "Untitled".into() } else { name });
+    };
     view! {
         <div class="box search">
             <input
                 node_ref=input
                 type="text"
-                placeholder="Search your Google Docs by name"
-                aria-label="Search your Google Docs by name"
+                placeholder="Open a Google Doc by name"
+                aria-label="Open a Google Doc by name"
                 on:input=move |ev| words.set(event_target_value(&ev))
             />
             <div class="results">
                 {move || match found.get() {
                     None => view! { <p class="hint">"Looking…"</p> }.into_any(),
                     Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
+                    Some(Ok(list)) if list.is_empty() => {
+                        view! { <p class="hint">"No doc by that name."</p> }.into_any()
+                    }
                     Some(Ok(list)) => {
-                        let list: Vec<_> =
-                            list.into_iter().filter(|f| app.tree.with(|t| t.get(&f.id).is_none())).collect();
-                        if list.is_empty() {
-                            return view! { <p class="hint">"Nothing left to add here."</p> }.into_any();
-                        }
                         list.into_iter()
                             .map(|f| {
+                                let here = app.book.with(|b| b.as_ref().is_some_and(|b| b.id == f.id));
                                 view! {
-                                    <button on:click=move |_| app.adopt(f.clone())>
+                                    <button
+                                        aria-selected=here.to_string()
+                                        on:click=move |_| {
+                                            app.dialog.set(Dialog::None);
+                                            app.open_book(f.clone(), None);
+                                        }
+                                    >
                                         <span>{f.title.clone()}</span>
-                                        <small>"Add"</small>
                                     </button>
                                 }
                             })
@@ -280,7 +293,22 @@ fn AddDocs() -> impl IntoView {
                     }
                 }}
             </div>
-            <p class="hint">"Adding a doc leaves the doc itself as it is."</p>
+            <Show when=move || !app.account.with(|a| a.all_docs)>
+                <p class="hint">
+                    "Only docs made in Graphlo are listed. "
+                    <button class="link" on:click=move |_| app.dialog.set(Dialog::Connect)>
+                        "Let it open your other docs"
+                    </button>
+                </p>
+            </Show>
+            <div class="actions">
+                <button on:click=make>
+                    {move || {
+                        let w = words.get();
+                        if w.trim().is_empty() { "New doc".to_string() } else { format!("New doc “{}”", w.trim()) }
+                    }}
+                </button>
+            </div>
         </div>
     }
 }
@@ -289,19 +317,23 @@ fn AddDocs() -> impl IntoView {
 fn Delete(id: String) -> impl IntoView {
     let app = App::get();
     let (title, kids) = app.tree.with_untracked(|t| {
-        (t.get(&id).map(|p| p.title.clone()).unwrap_or_default(), t.children(Some(&id)).len())
+        (t.get(&id).map(|p| p.title.clone()).unwrap_or_default(), t.clone().remove(&id).len() - 1)
     });
     let sample = app.backend.get_untracked() == crate::backend::Backend::Sample;
     view! {
         <div class="box">
             <h2>"Delete “" {title} "”?"</h2>
             <p>
-                {if sample {
-                    "This sample page will be gone for good."
-                } else {
-                    "The doc goes to the trash in Google Drive, where you can restore it for 30 days."
+                {match kids {
+                    0 => String::new(),
+                    1 => "The page inside it is deleted too. ".into(),
+                    n => format!("The {n} pages inside it are deleted too. "),
                 }}
-                {(kids > 0).then_some(" The pages inside it move up a level.")}
+                {if sample {
+                    "This is a sample page, so it will be gone for good."
+                } else {
+                    "Tabs do not go to a trash. To get one back, use the doc's version history in Google Docs."
+                }}
             </p>
             <div class="actions">
                 <button on:click=move |_| app.dialog.set(Dialog::None)>"Cancel"</button>

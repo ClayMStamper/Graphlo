@@ -1,15 +1,13 @@
-//! Pages kept as real Google Docs.
+//! The Google side: a Google Doc is the workspace and its tabs are the pages.
 //!
-//! A page is a Doc whose Drive `appProperties` mark it as one and name its
-//! parent. Nothing is ever written into the document to hold the hierarchy.
+//! Nothing of Graphlo's own is ever written into a doc.
 
 use crate::backend::{Error, Found};
 use crate::shell;
 use gloo_net::http::{Method, RequestBuilder};
 use graphlo_core::doc::Doc;
-use graphlo_core::gdoc::{self, Remote};
+use graphlo_core::gdoc::{self, Book};
 use graphlo_core::sync;
-use graphlo_core::tree::Page;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
@@ -17,11 +15,7 @@ const FILES: &str = "https://www.googleapis.com/drive/v3/files";
 const DOCS: &str = "https://docs.googleapis.com/v1/documents";
 const DOC_TYPE: &str = "application/vnd.google-apps.document";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
-const FIELDS: &str = "id,name,modifiedTime,appProperties";
-
 const KIND: &str = "graphlo";
-const PARENT: &str = "graphloParent";
-const ORDER: &str = "graphloOrder";
 
 thread_local! {
     static FOLDER: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -86,7 +80,7 @@ async fn list(q: &str, order: &str, max: Option<usize>) -> Result<Vec<Value>, Er
                 "{FILES}?q={}&pageSize={size}&orderBy={}&fields={}{page}",
                 enc(q),
                 enc(order),
-                enc(&format!("nextPageToken,files({FIELDS})"))
+                enc("nextPageToken,files(id,name)")
             ),
             None,
         )
@@ -99,20 +93,12 @@ async fn list(q: &str, order: &str, max: Option<usize>) -> Result<Vec<Value>, Er
     }
 }
 
-fn page(v: &Value) -> Page {
+fn found(v: &Value) -> Found {
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let props = &v["appProperties"];
-    Page {
-        id: s(&v["id"]),
-        title: s(&v["name"]),
-        parent: props[PARENT].as_str().filter(|p| !p.is_empty()).map(Into::into),
-        // A doc that someone dropped into the folder has no place yet: last.
-        order: props[ORDER].as_str().and_then(|o| o.parse().ok()).unwrap_or(1e9),
-        version: s(&v["modifiedTime"]),
-    }
+    Found { id: s(&v["id"]), title: s(&v["name"]) }
 }
 
-/// New pages are gathered in one Drive folder so that they are easy to find.
+/// New docs are gathered in one Drive folder so that they are easy to find.
 async fn folder() -> Result<String, Error> {
     if let Some(id) = FOLDER.with_borrow(Clone::clone) {
         return Ok(id);
@@ -125,7 +111,7 @@ async fn folder() -> Result<String, Error> {
         Some(v) => v,
         None => {
             let body = json!({ "name": "Graphlo", "mimeType": FOLDER_TYPE, "appProperties": { KIND: "folder" } });
-            call(Method::POST, &format!("{FILES}?fields={}", enc(FIELDS)), Some(&body)).await?
+            call(Method::POST, &format!("{FILES}?fields=id,name"), Some(&body)).await?
         }
     };
     let id = v["id"].as_str().unwrap_or("").to_string();
@@ -133,72 +119,47 @@ async fn folder() -> Result<String, Error> {
     Ok(id)
 }
 
-pub async fn pages() -> Result<Vec<Page>, Error> {
-    let folder = folder().await?;
-    let q = format!(
-        "mimeType='{DOC_TYPE}' and trashed=false and \
-         (appProperties has {{ key='{KIND}' and value='page' }} or '{folder}' in parents)"
-    );
-    Ok(list(&q, "createdTime", None).await?.iter().map(page).collect())
-}
-
-pub async fn create(title: &str, parent: Option<&str>, order: f64) -> Result<Page, Error> {
-    let mut props = json!({ KIND: "page", ORDER: order.to_string() });
-    if let Some(p) = parent {
-        props[PARENT] = json!(p);
-    }
-    let body = json!({
-        "name": title, "mimeType": DOC_TYPE, "parents": [folder().await?], "appProperties": props,
-    });
-    Ok(page(&call(Method::POST, &format!("{FILES}?fields={}", enc(FIELDS)), Some(&body)).await?))
-}
-
-async fn patch(id: &str, body: Value) -> Result<(), Error> {
-    call(Method::PATCH, &format!("{FILES}/{id}?fields=id"), Some(&body)).await.map(drop)
-}
-
-pub async fn rename(id: &str, title: &str) -> Result<(), Error> {
-    patch(id, json!({ "name": title })).await
-}
-
-pub async fn place(id: &str, parent: Option<&str>, order: f64) -> Result<(), Error> {
-    // `null` removes a property.
-    patch(id, json!({ "appProperties": { KIND: "page", PARENT: parent, ORDER: order.to_string() } })).await
-}
-
-pub async fn trash(id: &str) -> Result<(), Error> {
-    patch(id, json!({ "trashed": true })).await
-}
-
-pub async fn find(words: &str) -> Result<Vec<Found>, Error> {
+/// Docs whose name has these words, the ones changed last first.
+pub async fn docs(words: &str) -> Result<Vec<Found>, Error> {
     let mut q = format!("mimeType='{DOC_TYPE}' and trashed=false");
     let words = words.trim();
     if !words.is_empty() {
         q += &format!(" and name contains '{}'", words.replace('\\', "\\\\").replace('\'', "\\'"));
     }
-    let found = list(&q, "modifiedTime desc", Some(40)).await?;
-    Ok(found
-        .iter()
-        .map(page)
-        .map(|p| Found { id: p.id, title: p.title })
-        .collect())
+    Ok(list(&q, "modifiedTime desc", Some(40)).await?.iter().map(found).collect())
 }
 
-pub async fn load(id: &str) -> Result<Remote, Error> {
-    Ok(gdoc::parse(&call(Method::GET, &format!("{DOCS}/{id}"), None).await?))
+pub async fn create_doc(title: &str) -> Result<Found, Error> {
+    let body = json!({ "name": title, "mimeType": DOC_TYPE, "parents": [folder().await?] });
+    Ok(found(&call(Method::POST, &format!("{FILES}?fields=id,name"), Some(&body)).await?))
 }
 
-pub async fn save(id: &str, base: &Doc, target: &Doc, revision: Option<&str>) -> Result<Remote, Error> {
-    let reqs: Vec<Value> = sync::plan(base, target).iter().map(|r| r.to_json()).collect();
+pub async fn modified(doc: &str) -> Result<String, Error> {
+    let v = call(Method::GET, &format!("{FILES}/{doc}?fields=modifiedTime,name"), None).await?;
+    Ok(format!("{} {}", v["modifiedTime"], v["name"]))
+}
+
+pub async fn load(doc: &str) -> Result<Book, Error> {
+    let url = format!("{DOCS}/{doc}?includeTabsContent=true");
+    Ok(gdoc::parse_book(&call(Method::GET, &url, None).await?))
+}
+
+async fn batch(doc: &str, requests: Vec<Value>, revision: Option<&str>) -> Result<Value, Error> {
+    let mut body = json!({ "requests": requests });
+    if let Some(r) = revision {
+        body["writeControl"] = json!({ "requiredRevisionId": r });
+    }
+    call(Method::POST, &format!("{DOCS}/{doc}:batchUpdate"), Some(&body)).await
+}
+
+/// Writes one tab, and returns the whole doc as it is afterwards.
+pub async fn save(doc: &str, tab: &str, base: &Doc, target: &Doc, revision: Option<&str>) -> Result<Book, Error> {
+    let reqs: Vec<Value> = sync::plan(base, target).iter().map(|r| r.to_json(tab)).collect();
     if !reqs.is_empty() {
-        let mut body = json!({ "requests": reqs });
-        if let Some(r) = revision {
-            // Our indexes only make sense against the revision we read.
-            body["writeControl"] = json!({ "requiredRevisionId": r });
-        }
-        if let Err(e) = call(Method::POST, &format!("{DOCS}/{id}:batchUpdate"), Some(&body)).await {
+        // Our indexes only make sense against the revision we read.
+        if let Err(e) = batch(doc, reqs, revision).await {
             if let Error::Refused(400, _) = e {
-                let now = load(id).await?;
+                let now = load(doc).await?;
                 if now.revision.as_deref() != revision {
                     return Err(Error::Conflict(Box::new(now)));
                 }
@@ -206,5 +167,39 @@ pub async fn save(id: &str, base: &Doc, target: &Doc, revision: Option<&str>) ->
             return Err(e);
         }
     }
-    load(id).await
+    load(doc).await
+}
+
+pub async fn add(doc: &str, title: &str, parent: Option<&str>, index: usize) -> Result<String, Error> {
+    let mut props = json!({ "title": title, "index": index });
+    if let Some(p) = parent {
+        props["parentTabId"] = json!(p);
+    }
+    let v = batch(doc, vec![json!({ "addDocumentTab": { "tabProperties": props } })], None).await?;
+    v["replies"][0]["addDocumentTab"]["tabProperties"]["tabId"]
+        .as_str()
+        .map(Into::into)
+        .ok_or_else(|| Error::Other("Google Docs did not say which tab it added.".into()))
+}
+
+pub async fn rename(doc: &str, tab: &str, title: &str) -> Result<(), Error> {
+    update_tab(doc, json!({ "tabId": tab, "title": title }), "title").await
+}
+
+pub async fn place(doc: &str, tab: &str, parent: Option<&str>, index: usize) -> Result<(), Error> {
+    // Naming the parent in `fields` but leaving it out means the top level.
+    let mut props = json!({ "tabId": tab, "index": index });
+    if let Some(p) = parent {
+        props["parentTabId"] = json!(p);
+    }
+    update_tab(doc, props, "parentTabId,index").await
+}
+
+async fn update_tab(doc: &str, props: Value, fields: &str) -> Result<(), Error> {
+    let req = json!({ "updateDocumentTabProperties": { "tabProperties": props, "fields": fields } });
+    batch(doc, vec![req], None).await.map(drop)
+}
+
+pub async fn delete(doc: &str, tab: &str) -> Result<(), Error> {
+    batch(doc, vec![json!({ "deleteTab": { "tabId": tab } })], None).await.map(drop)
 }

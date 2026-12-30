@@ -43,12 +43,13 @@ pub enum Req {
 }
 
 impl Req {
-    pub fn to_json(&self) -> Value {
-        let r = |r: &Range<u32>| json!({ "startIndex": r.start, "endIndex": r.end });
+    /// The request, aimed at one tab.
+    pub fn to_json(&self, tab: &str) -> Value {
+        let r = |r: &Range<u32>| json!({ "startIndex": r.start, "endIndex": r.end, "tabId": tab });
         match self {
             Req::Delete(x) => json!({ "deleteContentRange": { "range": r(x) } }),
             Req::Insert { at, text } => {
-                json!({ "insertText": { "location": { "index": at }, "text": text } })
+                json!({ "insertText": { "location": { "index": at, "tabId": tab }, "text": text } })
             }
             Req::ParaKind(x, k) => {
                 let name = match k {
@@ -90,9 +91,14 @@ impl Req {
                 if m.link {
                     fields.push("link");
                     if let Some(l) = &s.link {
-                        let link = match l.strip_prefix('#').and_then(|l| l.split_once('=')) {
-                            Some(("heading", id)) => json!({ "headingId": id }),
-                            Some(("bookmark", id)) => json!({ "bookmarkId": id }),
+                        let part = l.strip_prefix('#').and_then(|l| l.split_once('='));
+                        let inner = |rest: &str| {
+                            let (id, at) = rest.split_once("&tab=").unwrap_or((rest, tab));
+                            json!({ "id": id, "tabId": at })
+                        };
+                        let link = match part {
+                            Some(("heading", rest)) => json!({ "heading": inner(rest) }),
+                            Some(("bookmark", rest)) => json!({ "bookmark": inner(rest) }),
                             Some(("tab", id)) => json!({ "tabId": id }),
                             _ => json!({ "url": l }),
                         };
