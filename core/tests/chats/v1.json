@@ -1,0 +1,72 @@
+{
+ "format": 1,
+ "id": "k1-ab",
+ "book": "gdoc1",
+ "title": "Make it a city",
+ "service": "claude",
+ "model": "opus",
+ "effort": "low",
+ "session": "ab-1",
+ "created": 1798655000000.0,
+ "updated": 1798655009000.0,
+ "turns": [
+  {
+   "mine": true,
+   "text": "Make it a city",
+   "about": "town",
+   "failed": null,
+   "fates": {}
+  },
+  {
+   "mine": false,
+   "text": "Two changes.\n```graphlo\n{\"page\":\"t.1\",\"line\":1,\"find\":\"town\",\"replace\":\"city\"}\n```\n```graphlo\n{\"page\":\"t.1\",\"line\":7,\"find\":\"x\",\"replace\":\"y\"}\n```\n",
+   "about": null,
+   "failed": null,
+   "fates": {
+    "1": {
+     "state": "accepted",
+     "why": ""
+    },
+    "2": {
+     "state": "refused",
+     "why": "It points at a line that is not there."
+    }
+   },
+   "seen": {
+    "t.1": "0"
+   }
+  }
+ ],
+ "pages": {
+  "0": {
+   "blocks": [
+    {
+     "Para": {
+      "style": {
+       "kind": "Normal",
+       "list": null,
+       "align": "Start"
+      },
+      "inlines": [
+       {
+        "Text": {
+         "text": "Held in a town",
+         "style": {
+          "bold": false,
+          "italic": false,
+          "underline": false,
+          "strike": false,
+          "code": false,
+          "script": "None",
+          "caps": false,
+          "link": null
+         }
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ }
+}

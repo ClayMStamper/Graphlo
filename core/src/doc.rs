@@ -15,7 +15,17 @@ pub struct Style {
     pub underline: bool,
     pub strike: bool,
     pub code: bool,
+    pub script: Script,
+    pub caps: bool,
     pub link: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Script {
+    #[default]
+    None,
+    Super,
+    Sub,
 }
 
 impl Style {
@@ -30,7 +40,7 @@ impl Style {
 
 /// A non-text element inside a paragraph. Two atoms are the same if their keys
 /// are; the rest is presentation (image addresses, for one, expire).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Atom {
     pub key: String,
     pub label: String,
@@ -39,9 +49,22 @@ pub struct Atom {
     pub link: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
+    /// How wide the image is in the doc, in CSS pixels.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// The width and height of an image in points, as Google has them.
+    #[serde(default)]
+    pub size: Option<(f64, f64)>,
+    /// Why Graphlo cannot move this image without spoiling it.
+    #[serde(default)]
+    pub fixed: Option<String>,
 }
 
 impl Atom {
+    /// An image that can be put back elsewhere just as it is.
+    pub fn can_move(&self) -> bool {
+        self.image.is_some() && self.size.is_some() && self.fixed.is_none()
+    }
     /// A link chip can be recreated as a plain link, so it may be deleted.
     pub fn is_protected(&self) -> bool {
         self.link.is_none()
@@ -85,6 +108,17 @@ pub enum ListKind {
 pub struct ParaStyle {
     pub kind: ParaKind,
     pub list: Option<(ListKind, u8)>,
+    #[serde(default)]
+    pub align: Align,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+    Justify,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,6 +137,19 @@ pub struct Opaque {
     pub rows: Vec<Vec<String>>,
     #[serde(default)]
     pub links: Vec<String>,
+    #[serde(default)]
+    pub images: Vec<Picture>,
+}
+
+/// An image in a read-only block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    #[serde(default)]
+    pub id: String,
+    pub src: String,
+    pub width: Option<u32>,
+    /// The row and column, when it is in a table.
+    pub cell: Option<(usize, usize)>,
 }
 impl PartialEq for Opaque {
     fn eq(&self, o: &Self) -> bool {
@@ -160,6 +207,9 @@ impl Cell {
             Cell::Atom(a) => a.is_protected(),
             _ => false,
         }
+    }
+    pub fn can_move(&self) -> bool {
+        matches!(self, Cell::Atom(a) if a.can_move())
     }
     /// Identity ignoring formatting.
     pub fn content(&self) -> Content {
@@ -263,6 +313,16 @@ impl Doc {
         }
         blocks.extend(open.map(Block::Para));
         Doc { blocks }
+    }
+
+    pub fn atoms(&self) -> impl Iterator<Item = &Atom> {
+        let inlines = self.blocks.iter().flat_map(|b| if let Block::Para(p) = b { &p.inlines[..] } else { &[] });
+        inlines.filter_map(|i| if let Inline::Atom(a) = i { Some(a) } else { None })
+    }
+    pub fn atoms_mut(&mut self) -> impl Iterator<Item = &mut Atom> {
+        let inlines =
+            self.blocks.iter_mut().flat_map(|b| if let Block::Para(p) = b { &mut p.inlines[..] } else { &mut [] });
+        inlines.filter_map(|i| if let Inline::Atom(a) = i { Some(a) } else { None })
     }
 
     /// The tabs of the doc `home` that this one points at, in order, without

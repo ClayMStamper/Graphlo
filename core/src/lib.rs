@@ -1,10 +1,13 @@
 //! Everything in Graphlo that does not need a browser or a network.
 
+pub mod assist;
+pub mod comments;
 pub mod doc;
 pub mod gdoc;
 pub mod graph;
 pub mod merge;
 pub mod sync;
+pub mod thread;
 pub mod tree;
 
 use std::collections::HashMap;

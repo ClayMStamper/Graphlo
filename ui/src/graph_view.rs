@@ -243,6 +243,10 @@ fn colors(canvas: &HtmlCanvasElement) -> Colors {
     }
 }
 
+fn context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
+    canvas.get_context("2d").ok().flatten()?.dyn_into().ok()
+}
+
 fn wake(state: &Shared, canvas: &HtmlCanvasElement) {
     if std::mem::replace(&mut state.borrow_mut().running, true) {
         return;
@@ -256,7 +260,7 @@ fn frame(state: Shared, canvas: HtmlCanvasElement) {
         state.borrow_mut().running = false;
         return;
     }
-    let Some(g) = canvas.get_context("2d").ok().flatten().and_then(|g| g.dyn_into().ok()) else { return };
+    let Some(g) = context(&canvas) else { return };
     let busy = {
         let mut s = state.borrow_mut();
         let busy = s.catch_up();
@@ -350,9 +354,17 @@ pub fn GraphView() -> impl IntoView {
         let resized = Closure::<dyn Fn()>::new(move || {
             let r = c.get_bounding_client_rect();
             let ratio = window().device_pixel_ratio();
-            c.set_width((r.width() * ratio) as u32);
-            c.set_height((r.height() * ratio) as u32);
+            let (w, h) = ((r.width() * ratio).round() as u32, (r.height() * ratio).round() as u32);
             shared().borrow_mut().size = (r.width(), r.height());
+            if (c.width(), c.height()) != (w, h) {
+                c.set_width(w);
+                c.set_height(h);
+                // That wiped the canvas. Waiting for the next frame would show
+                // it empty, which flickers while the divider is dragged.
+                if let Some(g) = context(&c) {
+                    shared().borrow().draw(&g, &colors(&c));
+                }
+            }
             awake();
         });
         if let Ok(o) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {

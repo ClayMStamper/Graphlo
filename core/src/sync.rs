@@ -13,6 +13,7 @@ use crate::gdoc::CODE_FONT;
 use crate::intern;
 use serde_json::{json, Map, Value};
 use similar::{capture_diff_slices, Algorithm, DiffOp};
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// The body's first character. Index 0 is the opening section break.
@@ -28,14 +29,19 @@ pub struct Mask {
     pub underline: bool,
     pub strike: bool,
     pub code: bool,
+    pub script: bool,
+    pub caps: bool,
     pub link: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Req {
     Delete(Range<u32>),
     Insert { at: u32, text: String },
+    /// An image, by the key it has in the target.
+    Image { at: u32, key: String, uri: String, size: (f64, f64) },
     ParaKind(Range<u32>, ParaKind),
+    ParaAlign(Range<u32>, Align),
     TextStyle(Range<u32>, Style, Mask),
     DeleteBullets(Range<u32>),
     ResetIndent(Range<u32>),
@@ -51,6 +57,14 @@ impl Req {
             Req::Insert { at, text } => {
                 json!({ "insertText": { "location": { "index": at, "tabId": tab }, "text": text } })
             }
+            Req::Image { at, uri, size: (w, h), .. } => {
+                let points = |m: &f64| json!({ "magnitude": m, "unit": "PT" });
+                json!({ "insertInlineImage": {
+                    "location": { "index": at, "tabId": tab },
+                    "uri": uri,
+                    "objectSize": { "width": points(w), "height": points(h) },
+                }})
+            }
             Req::ParaKind(x, k) => {
                 let name = match k {
                     ParaKind::Normal => "NORMAL_TEXT".into(),
@@ -64,6 +78,19 @@ impl Req {
                     "fields": "namedStyleType",
                 }})
             }
+            Req::ParaAlign(x, a) => {
+                let mut style = Map::new();
+                let name = match a {
+                    Align::Start => None,
+                    Align::Center => Some("CENTER"),
+                    Align::End => Some("END"),
+                    Align::Justify => Some("JUSTIFIED"),
+                };
+                style.extend(name.map(|n| ("alignment".into(), json!(n))));
+                json!({ "updateParagraphStyle": {
+                    "range": r(x), "paragraphStyle": style, "fields": "alignment",
+                }})
+            }
             Req::TextStyle(x, s, m) => {
                 // A field named in the mask but absent from the style goes back
                 // to what the paragraph inherits, which is what "not bold" means.
@@ -74,6 +101,7 @@ impl Req {
                     (m.italic, s.italic, "italic"),
                     (m.underline, s.underline, "underline"),
                     (m.strike, s.strike, "strikethrough"),
+                    (m.caps, s.caps, "smallCaps"),
                 ] {
                     if masked {
                         fields.push(name);
@@ -81,6 +109,15 @@ impl Req {
                             style.insert(name.into(), json!(true));
                         }
                     }
+                }
+                if m.script {
+                    fields.push("baselineOffset");
+                    let name = match s.script {
+                        Script::None => None,
+                        Script::Super => Some("SUPERSCRIPT"),
+                        Script::Sub => Some("SUBSCRIPT"),
+                    };
+                    style.extend(name.map(|n| ("baselineOffset".into(), json!(n))));
                 }
                 if m.code {
                     fields.push("weightedFontFamily");
@@ -135,22 +172,184 @@ enum Item {
     Ins(usize),
 }
 
-pub fn plan(base: &Doc, target: &Doc) -> Vec<Req> {
+/// `gone` has the keys of images that were deleted on purpose. Any other that
+/// is not in the target stays where it was.
+pub fn plan(base: &Doc, target: &Doc, gone: &HashSet<String>) -> Vec<Req> {
     if base == target {
         return vec![];
     }
-    let b = base.cells();
     let t = recreate_chips(base, target);
-    let mut items = align(&b, &t);
-    fix_boundaries(&mut items, &b, &t);
-    insertions_first(&mut items);
-
-    let mut reqs = text_edits(&items, &b, &t);
+    let (mut reqs, b) = place_images(base.cells(), &t, gone);
+    let items = arranged(&b, &t);
+    reqs.extend(text_edits(&items, &b, &t));
     let result = outcome(&items, &b, &t);
     paragraph_kinds(&result, &mut reqs);
+    alignments(&result, &mut reqs);
     text_styles(&result, &mut reqs);
     bullets(&result, &mut reqs);
     reqs
+}
+
+fn arranged(b: &[Cell], t: &[Cell]) -> Vec<Item> {
+    let mut items = align(b, t);
+    fix_boundaries(&mut items, b, t);
+    insertions_first(&mut items);
+    items
+}
+
+/// The target, but with every image where it was. For when Google does not
+/// take one.
+pub fn without_images(base: &Doc, target: &Doc) -> Doc {
+    let letters = |d: &Doc| -> Vec<Cell> { d.cells().into_iter().filter(|c| !c.can_move() && !c.is_nl()).collect() };
+    if letters(base) == letters(target) {
+        return base.clone();
+    }
+    let (b, t) = (base.cells(), recreate_chips(base, target));
+    // A line that was made for an image goes with it.
+    let still = stay_put(&b, &t);
+    let made = |b: &Block| match b {
+        Block::Para(p) if !p.inlines.is_empty() => {
+            p.inlines.iter().all(|i| matches!(i, Inline::Atom(a) if a.can_move() && !still.contains(&Content::Obj(a.key.clone()))))
+        }
+        _ => false,
+    };
+    let mut kept = Doc::from_cells(t);
+    kept.blocks.retain(|b| !made(b));
+    let mut t = kept.cells();
+    t.retain(|c| !c.can_move());
+    Doc::from_cells(outcome(&arranged(&b, &t), &b, &t).into_iter().map(|a| a.want.clone()))
+}
+
+/// Google Docs cannot move an image. So it is inserted again at the new place,
+/// and only then deleted at the old one. All else is arranged around it later.
+/// Returns the requests, and the cells once they have run.
+fn place_images(b: Vec<Cell>, t: &[Cell], gone: &HashSet<String>) -> (Vec<Req>, Vec<Cell>) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Is {
+        Staying,
+        Leaving,
+        New,
+    }
+    let still = stay_put(&b, t);
+    // What the server says of an image counts more than what we remember.
+    let stuck: HashSet<Content> =
+        b.iter().filter(|c| c.is_protected() && !c.can_move()).map(Cell::content).collect();
+    let moves = |c: &Cell| c.can_move() && !still.contains(&c.content()) && !stuck.contains(&c.content());
+    let there: HashSet<Content> = t.iter().map(Cell::content).collect();
+    let is = |c: &Cell| match c {
+        Cell::Atom(a) if moves(c) && (there.contains(&c.content()) || gone.contains(&a.key)) => Is::Leaving,
+        _ => Is::Staying,
+    };
+    let mut now: Vec<(Cell, Is)> = b.into_iter().map(|c| { let i = is(&c); (c, i) }).collect();
+
+    let rest: Vec<Cell> = now.iter().filter(|c| c.1 == Is::Staying).map(|c| c.0.clone()).collect();
+    let others: Vec<Cell> = t.iter().filter(|c| !moves(c)).cloned().collect();
+    let index = |now: &[(Cell, Is)], i: usize| BODY_START + now[..i].iter().map(|c| c.0.len16()).sum::<u32>();
+    let mut reqs = vec![];
+    let mut no_room = HashSet::new();
+    let mut items = None;
+    let mut before = 0; // How many of `others` come before this one.
+    for c in t {
+        let a = match c {
+            Cell::Atom(a) if moves(c) => a,
+            _ => {
+                before += 1;
+                continue;
+            }
+        };
+        let items = items.get_or_insert_with(|| align(&rest, &others));
+        let after = items.iter().rev().find_map(|i| match i {
+            Item::Keep(b, t) if *t < before => Some(b + 1),
+            _ => None,
+        });
+        let mut to = after.unwrap_or(0);
+        if rest.get(to).is_none_or(Cell::is_opaque) && to > 0 && rest[to - 1].is_nl() {
+            to -= 1; // Not right before a table, but at the end of the line above it.
+        }
+        let place = now.iter().enumerate().filter(|(_, c)| c.1 == Is::Staying).nth(to).map(|(i, _)| i);
+        let place = place.filter(|&i| !now[i].0.is_opaque());
+        if let (Some(at), Some(uri), Some(size)) = (place, a.image.clone(), a.size) {
+            reqs.push(Req::Image { at: index(&now, at), key: a.key.clone(), uri, size });
+            now.insert(at, (Cell::Atom(Atom { len: 1, ..a.clone() }), Is::New));
+        } else {
+            no_room.insert(c.content());
+        }
+    }
+    while let Some(i) = now.iter().rposition(|c| c.1 == Is::Leaving && !no_room.contains(&c.0.content())) {
+        let at = index(&now, i);
+        reqs.push(Req::Delete(at..at + now[i].0.len16()));
+        now.remove(i);
+    }
+    (reqs, now.into_iter().map(|c| c.0).collect())
+}
+
+/// The images that did not move: no text that is still there went from one side
+/// of them to the other.
+fn stay_put(b: &[Cell], t: &[Cell]) -> HashSet<Content> {
+    let split = |cells: &[Cell]| {
+        let (mut rest, mut images) = (vec![], vec![]);
+        for c in cells {
+            if c.can_move() {
+                images.push((c.content(), rest.len()));
+            } else {
+                rest.push(c.clone());
+            }
+        }
+        (rest, images)
+    };
+    let ((rb, ib), (rt, it)) = (split(b), split(t));
+    if ib.is_empty() {
+        return HashSet::new();
+    }
+    let kept: Vec<(usize, usize)> =
+        align(&rb, &rt).into_iter().filter_map(|i| if let Item::Keep(b, t) = i { Some((b, t)) } else { None }).collect();
+    let letters = |c: &[Cell]| c.iter().filter(|c| !c.is_nl()).count();
+    let same = kept.iter().filter(|k| !rb[k.0].is_nl()).count();
+    let edited = same < letters(&rb) || same < letters(&rt);
+    // Rewritten text has some letters in common by chance.
+    let few = if edited { 8 } else { 1 };
+    let stays = |(key, at): &(Content, usize)| {
+        let to = it.iter().find(|i| i.0 == *key).map(|i| i.1);
+        // What cannot be moved settles it.
+        let weight = |k: &&(usize, usize)| if rb[k.0].is_protected() { few } else { 1 };
+        to.is_some_and(|to| kept.iter().filter(|k| (k.0 < *at) != (k.1 < to)).map(|k| weight(&k)).sum::<usize>() < few)
+    };
+    let mine: Vec<Content> = ib.iter().filter(|i| stays(i)).map(|i| i.0.clone()).collect();
+    let theirs: Vec<Content> = it.into_iter().map(|i| i.0).filter(|k| mine.contains(k)).collect();
+    // And they are still in the same order.
+    let [km, kt] = intern([mine.clone(), theirs]);
+    let ops = capture_diff_slices(Algorithm::Myers, &km, &kt);
+    ops.iter().filter(|o| matches!(o, DiffOp::Equal { .. })).flat_map(|o| mine[o.old_range()].to_vec()).collect()
+}
+
+/// Images that are at a new place in `theirs` under a new name. That is what is
+/// left of a move, whoever made it: old and new key.
+pub fn renamed(base: &Doc, theirs: &Doc) -> Vec<(String, String)> {
+    let keys = |d: &Doc| -> HashSet<String> { d.atoms().map(|a| a.key.clone()).collect() };
+    let (kb, kt) = (keys(base), keys(theirs));
+    let list = |d: &Doc, not: &HashSet<String>| -> Vec<Atom> {
+        d.atoms().filter(|a| a.image.is_some() && !not.contains(&a.key)).cloned().collect()
+    };
+    let (left, came) = (list(base, &kt), list(theirs, &kb));
+    let alike = |a: &Atom, b: &Atom| match (a.size, b.size) {
+        (Some(a), Some(b)) => (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0,
+        _ => false,
+    };
+    // Only when there is no doubt which one is which.
+    let one = |a: &Atom, of: &[Atom]| of.iter().filter(|b| alike(a, b)).count() == 1;
+    let sure = left.iter().filter(|a| one(a, &left) && one(a, &came));
+    sure.filter_map(|a| came.iter().find(|b| alike(a, b)).map(|b| (a.key.clone(), b.key.clone()))).collect()
+}
+
+/// Where cell number `cell` is for Google Docs.
+pub fn index_of(doc: &Doc, cell: usize) -> u32 {
+    BODY_START + doc.cells().iter().take(cell).map(Cell::len16).sum::<u32>()
+}
+/// The cell that has the position `index` in Google Docs.
+pub fn cell_at(doc: &Doc, index: u32) -> usize {
+    let mut at = BODY_START;
+    let cells = doc.cells();
+    cells.iter().take_while(|c| { at += c.len16(); at <= index }).count()
 }
 
 /// Where the caret at cell `at` of `old` belongs in `new`, so that it stays in
@@ -506,6 +705,8 @@ fn text_styles(cells: &[After], reqs: &mut Vec<Req>) {
                     underline: s.underline != w.underline,
                     strike: s.strike != w.strike,
                     code: s.code != w.code,
+                    script: s.script != w.script,
+                    caps: s.caps != w.caps,
                     link,
                 }))
             }
@@ -521,6 +722,8 @@ fn text_styles(cells: &[After], reqs: &mut Vec<Req>) {
                     underline: s.link.is_none(),
                     strike: true,
                     code: s.code || near,
+                    script: true,
+                    caps: true,
                     link: true,
                 }))
             }
@@ -585,6 +788,26 @@ fn paragraph_kinds(cells: &[After], reqs: &mut Vec<Req>) {
             }
             reqs.push(Req::ParaKind(p.range, p.want.kind));
         }
+    }
+}
+
+/// After the kinds, because Docs may reset the rest of a paragraph's style when
+/// its kind changes.
+fn alignments(cells: &[After], reqs: &mut Vec<Req>) {
+    for p in paragraphs(cells) {
+        let same = p.was.is_some_and(|w| {
+            w.align == p.want.align && (w.kind == p.want.kind || w.align == Align::Start)
+        });
+        if same {
+            continue;
+        }
+        if let Some(Req::ParaAlign(r, a)) = reqs.last_mut() {
+            if *a == p.want.align && r.end == p.range.start {
+                r.end = p.range.end;
+                continue;
+            }
+        }
+        reqs.push(Req::ParaAlign(p.range, p.want.align));
     }
 }
 

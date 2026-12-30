@@ -315,3 +315,55 @@ fn switching_modes_ends_up_readable() {
     assert!(crossed * 100 < links * 3, "{crossed} crossings in {links} links");
     assert_eq!(touching, 0);
 }
+
+#[test]
+fn reads_images_and_comments() {
+    let image = |uri: &str| json!({ "embeddedObject": {
+        "size": { "width": { "magnitude": 72, "unit": "PT" } }, "imageProperties": { "contentUri": uri } } });
+    let words = |a: u32, b: u32, t: &str| json!({ "startIndex": a, "endIndex": b, "textRun": { "content": t } });
+    let post = |id: &str, text: &str| json!({ "postId": id, "content": text, "author": { "displayName": "Ann", "me": true } });
+    let book = gdoc::parse_book(&json!({
+        "documentId": "D", "title": "Doc",
+        "comments": [
+            { "commentId": "late", "anchorId": "a2", "headPost": post("1", "second"), "status": "RESOLVED" },
+            { "commentId": "lost", "anchorId": "gone", "headPost": post("2", "nowhere"), "plainTextQuote": "old" },
+            { "commentId": "first", "anchorId": "a1", "headPost": post("3", "first"), "status": "OPEN",
+              "replies": [post("4", "yes"), { "postId": "5", "deleted": true }] },
+        ],
+        "tabs": [{ "tabProperties": { "tabId": "t.0", "title": "A" }, "documentTab": {
+            "inlineObjects": { "i": { "inlineObjectProperties": image("https://x.googleusercontent.com/i") } },
+            "positionedObjects": { "p": { "positionedObjectProperties": image("https://x.googleusercontent.com/p") } },
+            "commentAnchors": {
+                "a2": { "anchorId": "a2", "ranges": [{ "startIndex": 5, "endIndex": 7 }] },
+                "a1": { "anchorId": "a1", "ranges": [{ "startIndex": 1, "endIndex": 4 }] },
+            },
+            "body": { "content": [
+                { "endIndex": 1, "sectionBreak": {} },
+                { "startIndex": 1, "endIndex": 8, "paragraph": { "paragraphStyle": { "alignment": "CENTER" }, "elements": [
+                    words(1, 4, "🦀a"), { "startIndex": 4, "endIndex": 5, "inlineObjectElement": { "inlineObjectId": "i" } },
+                    words(5, 8, "bc\n") ] } },
+                { "startIndex": 8, "endIndex": 11, "paragraph": { "positionedObjectIds": ["p"], "elements": [words(8, 11, "hi\n")] } },
+                { "startIndex": 11, "endIndex": 20, "table": { "tableRows": [{ "tableCells": [{ "content": [] }, { "content": [
+                    { "paragraph": { "elements": [{ "inlineObjectElement": { "inlineObjectId": "i" } }] } }] }] }] } },
+                { "startIndex": 20, "endIndex": 21, "paragraph": { "elements": [words(20, 21, "\n")] } },
+            ] },
+        } }],
+    }));
+    let doc = &book.tabs[0].1;
+    let Block::Para(p) = &doc.blocks[0] else { panic!() };
+    assert_eq!(p.style.align, Align::Center);
+    assert!(matches!(&p.inlines[1], Inline::Atom(a) if a.width == Some(96) && a.image.as_deref() == Some("https://x.googleusercontent.com/i")));
+    let Block::Opaque(o) = &doc.blocks[1] else { panic!() };
+    assert_eq!((o.label.as_str(), o.images[0].src.as_str()), ("hi", "https://x.googleusercontent.com/p"));
+    let Block::Opaque(o) = &doc.blocks[2] else { panic!() };
+    assert_eq!(o.images[0].cell, Some((0, 1)));
+
+    let ids: Vec<&str> = book.comments.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["first", "late", "lost"]);
+    let first = &book.comments[0];
+    // The crab is one cell but two of Google's units.
+    let place = first.place.clone().unwrap();
+    assert_eq!((place.from, place.to, first.posts.len()), (0, 2, 2));
+    assert_eq!(graphlo_core::sync::index_of(doc, place.to), 4);
+    assert!(book.comments[1].resolved && book.comments[2].place.is_none());
+}

@@ -2,9 +2,11 @@
 
 use crate::app::{App, Dialog};
 use crate::backend::Backend;
+use crate::menu::MenuBox;
 use crate::shell;
+use crate::updates::Updates;
 use graphlo_core::doc::tab_url;
-use leptos::html::{Div, Input};
+use leptos::html::Input;
 use leptos::prelude::*;
 use std::collections::HashSet;
 use wasm_bindgen::JsCast;
@@ -36,7 +38,7 @@ enum Drop {
 }
 
 #[component]
-pub fn Sidebar() -> impl IntoView {
+pub fn Sidebar(updates: Updates) -> impl IntoView {
     let app = App::get();
     let closed = RwSignal::new(HashSet::<String>::new());
     let dragged = RwSignal::new(None::<String>);
@@ -242,7 +244,7 @@ pub fn Sidebar() -> impl IntoView {
             </button>
             <button class="find" on:click=move |_| app.dialog.set(Dialog::Search)>
                 <span>"Find a page"</span>
-                <kbd>"Ctrl K"</kbd>
+                <kbd>"Alt /"</kbd>
             </button>
             <ul class="tree">
                 <For each=move || rows.get() key=|r| r.clone() children=row />
@@ -270,6 +272,18 @@ pub fn Sidebar() -> impl IntoView {
                             .into_any()
                     }
                 }}
+                {move || {
+                    updates
+                        .found()
+                        .map(|v| {
+                            view! {
+                                <button class="primary" on:click=move |_| app.dialog.set(Dialog::Settings)>
+                                    {format!("Update to {v}")}
+                                </button>
+                            }
+                        })
+                }}
+                <button on:click=move |_| app.dialog.set(Dialog::Settings)>"Settings"</button>
                 {(!shell::is_desktop()).then(|| view! { <p class="hint">"Browser preview"</p> })}
             </footer>
             {move || menu.get().map(|m| view! { <PageMenu m menu /> })}
@@ -326,23 +340,7 @@ fn Rename(id: String, title: String) -> impl IntoView {
 #[component]
 fn PageMenu(m: Menu, menu: RwSignal<Option<Menu>>) -> impl IntoView {
     let app = App::get();
-    let el = NodeRef::<Div>::new();
     let id = StoredValue::new(m.id);
-    let items = move || -> Vec<web_sys::HtmlElement> {
-        // The menu may be gone by the time its first frame comes.
-        let Some(el) = el.try_get_untracked().flatten() else { return vec![] };
-        let kids = el.children();
-        (0..kids.length()).filter_map(|i| kids.item(i)?.dyn_into().ok()).collect()
-    };
-    Effect::new(move || {
-        if el.get().is_some() {
-            request_animation_frame(move || {
-                if let Some(first) = items().first() {
-                    let _ = first.focus();
-                }
-            });
-        }
-    });
     let item = move |label: &'static str, key: &'static str, danger: bool, run: fn(App, String)| {
         view! {
             <button
@@ -360,43 +358,12 @@ fn PageMenu(m: Menu, menu: RwSignal<Option<Menu>>) -> impl IntoView {
         }
     };
     view! {
-        <div
-            class="backdrop"
-            on:pointerdown=move |_| menu.set(None)
-            on:contextmenu=move |ev| {
-                ev.prevent_default();
-                menu.set(None);
-            }
-        ></div>
-        <div
-            node_ref=el
-            class="menu"
-            role="menu"
-            aria-label="Page"
-            style=format!("left:min({}px, 100vw - 236px);top:min({}px, 100vh - 170px)", m.x, m.y)
-            on:keydown=move |ev| {
-                let list = items();
-                let at = list.iter().position(|i| document().active_element().is_some_and(|a| a.is_same_node(Some(i))));
-                let n = list.len();
-                let to = match (ev.key().as_str(), at) {
-                    ("ArrowDown", Some(a)) => (a + 1) % n,
-                    ("ArrowUp", Some(a)) => (a + n - 1) % n,
-                    ("ArrowDown" | "ArrowUp", None) => 0,
-                    ("Escape" | "Tab", _) => {
-                        ev.prevent_default();
-                        return menu.set(None);
-                    }
-                    _ => return,
-                };
-                ev.prevent_default();
-                let _ = list[to].focus();
-            }
-        >
+        <MenuBox x=m.x y=m.y label="Page" close=Callback::new(move |_| menu.set(None))>
             {item("Rename", "F2", false, |app, id| app.renaming.set(Some(id)))}
             {item("Add a page inside", "", false, |app, id| app.new_page(Some(id)))}
             {(app.backend.get_untracked() == Backend::Google)
                 .then(|| item("Open in Google Docs", "", false, |app, id| shell::open_url(&tab_url(&app.book_id(), &id))))}
             {item("Delete", "Del", true, |app, id| app.dialog.set(Dialog::Delete(id)))}
-        </div>
+        </MenuBox>
     }
 }

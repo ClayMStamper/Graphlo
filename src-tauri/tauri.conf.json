@@ -17,11 +17,12 @@
         "height": 840,
         "minWidth": 640,
         "minHeight": 420,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "zoomHotkeysEnabled": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.googleusercontent.com https://*.google.com; connect-src 'self' ipc: http://ipc.localhost https://www.googleapis.com https://docs.googleapis.com"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://www.googleapis.com https://docs.googleapis.com"
     }
   },
   "bundle": {

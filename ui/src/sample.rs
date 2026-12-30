@@ -39,7 +39,7 @@ pub fn found() -> Found {
     Found { id: ID.into(), title: TITLE.into() }
 }
 pub fn load() -> Book {
-    Book { id: ID.into(), title: TITLE.into(), revision: None, tabs: data().tabs }
+    Book { id: ID.into(), title: TITLE.into(), revision: None, tabs: data().tabs, comments: vec![] }
 }
 pub fn save(tab: &str, doc: &Doc) -> Book {
     change(|d| {
@@ -113,7 +113,7 @@ fn seed() -> Data {
             .map(|line| {
                 let list = |k| ParaStyle { list: Some((k, 0)), ..Default::default() };
                 let (style, mut rest) = if let Some(r) = line.strip_prefix("## ") {
-                    (ParaStyle { kind: ParaKind::Heading(2), list: None }, r)
+                    (ParaStyle { kind: ParaKind::Heading(2), ..Default::default() }, r)
                 } else if let Some(r) = line.strip_prefix("- ") {
                     (list(ListKind::Bullet), r)
                 } else if line.starts_with(|c: char| c.is_ascii_digit()) && line[1..].starts_with(". ") {

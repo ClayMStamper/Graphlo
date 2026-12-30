@@ -1,13 +1,15 @@
 use crate::app::{App, Dialog};
 use crate::backend::Found;
 use crate::editor::{path, Editor};
+use crate::keys;
 use crate::shell;
+use crate::updates::{UpdateSettings, Updates};
 use leptos::html::{Dialog as DialogEl, Input};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 #[component]
-pub fn Dialogs(editor: Editor) -> impl IntoView {
+pub fn Dialogs(editor: Editor, updates: Updates) -> impl IntoView {
     let app = App::get();
     let el = NodeRef::<DialogEl>::new();
     Effect::new(move || {
@@ -37,6 +39,8 @@ pub fn Dialogs(editor: Editor) -> impl IntoView {
                 Dialog::Connect => view! { <Connect /> }.into_any(),
                 Dialog::OpenDoc => view! { <OpenDoc /> }.into_any(),
                 Dialog::Delete(id) => view! { <Delete id /> }.into_any(),
+                Dialog::Settings => view! { <Settings updates /> }.into_any(),
+                Dialog::Shortcuts => view! { <Shortcuts /> }.into_any(),
                 Dialog::Link => view! { <Link editor /> }.into_any(),
             }}
         </dialog>
@@ -354,7 +358,9 @@ fn Delete(id: String) -> impl IntoView {
 #[component]
 fn Link(editor: Editor) -> impl IntoView {
     let app = App::get();
-    let url = RwSignal::new(String::new());
+    let old = editor.link_here().unwrap_or_default();
+    let url = RwSignal::new(old.clone());
+    let had = !old.is_empty();
     let input = NodeRef::new();
     focus_soon(input);
     let done = move |url: Option<String>| {
@@ -368,7 +374,7 @@ fn Link(editor: Editor) -> impl IntoView {
             on:submit=move |ev| {
                 ev.prevent_default();
                 let u = url.get_untracked().trim().to_string();
-                let has_scheme = u.contains("://") || u.starts_with("mailto:");
+                let has_scheme = u.contains("://") || u.starts_with("mailto:") || u.starts_with('#');
                 done(Some(if has_scheme { u } else { format!("https://{u}") }));
             }
         >
@@ -379,14 +385,73 @@ fn Link(editor: Editor) -> impl IntoView {
                     node_ref=input
                     type="text"
                     required
+                    value=old
                     placeholder="https://"
                     on:input=move |ev| url.set(event_target_value(&ev))
                 />
             </label>
             <div class="actions">
-                <button type="button" on:click=move |_| done(None)>"Remove link"</button>
+                {had.then(|| view! { <button type="button" on:click=move |_| done(None)>"Remove link"</button> })}
+                <button type="button" on:click=move |_| app.dialog.set(Dialog::None)>"Cancel"</button>
                 <button class="primary">"Set link"</button>
             </div>
         </form>
+    }
+}
+
+#[component]
+fn Settings(updates: Updates) -> impl IntoView {
+    let app = App::get();
+    let account = move || app.account.get();
+    view! {
+        <div class="box settings">
+            <h2>"Settings"</h2>
+            <UpdateSettings updates />
+            <h3>"Google"</h3>
+            <p>
+                {move || match (account().signed_in, account().all_docs) {
+                    (false, _) => "Not connected.",
+                    (true, true) => "Connected, with access to all your docs.",
+                    (true, false) => "Connected, with access to docs made in Graphlo.",
+                }}
+            </p>
+            <button on:click=move |_| app.dialog.set(Dialog::Connect)>
+                {move || if account().signed_in { "Change access" } else { "Connect Google Docs" }}
+            </button>
+            <h3>"Keyboard"</h3>
+            <button on:click=move |_| app.dialog.set(Dialog::Shortcuts)>"Show shortcuts"</button>
+            <div class="actions">
+                <button class="primary" on:click=move |_| app.dialog.set(Dialog::None)>"Close"</button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn Shortcuts() -> impl IntoView {
+    let app = App::get();
+    let mac = window().navigator().user_agent().is_ok_and(|u| u.contains("Mac"));
+    let name = move |k: &str| if mac { k.replace("Ctrl", "⌘").replace("Alt", "Option") } else { k.to_string() };
+    view! {
+        <div class="box shortcuts">
+            <h2>"Keyboard shortcuts"</h2>
+            {keys::LIST
+                .into_iter()
+                .map(|(title, list)| {
+                    view! {
+                        <h3>{title}</h3>
+                        <dl>
+                            {list
+                                .iter()
+                                .map(|(what, key)| view! { <div><dt>{*what}</dt><dd>{name(key)}</dd></div> })
+                                .collect_view()}
+                        </dl>
+                    }
+                })
+                .collect_view()}
+            <div class="actions">
+                <button class="primary" on:click=move |_| app.dialog.set(Dialog::None)>"Close"</button>
+            </div>
+        </div>
     }
 }

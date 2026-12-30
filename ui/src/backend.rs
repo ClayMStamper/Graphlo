@@ -3,6 +3,7 @@
 use crate::{google, sample};
 use graphlo_core::doc::Doc;
 use graphlo_core::gdoc::Book;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum Error {
     /// Someone else got there first. Holds the doc as it is now.
     Conflict(Box<Book>),
     Refused(u16, String),
+    /// Google did not take an image. The text can still be saved.
+    Image(String),
     Other(String),
 }
 
@@ -37,10 +40,21 @@ impl fmt::Display for Error {
             Error::Conflict(_) => write!(f, "This doc changed in Google Docs."),
             Error::Refused(403, why) => write!(f, "Google did not allow this: {why}"),
             Error::Refused(_, why) => write!(f, "Google refused this change: {why}"),
+            Error::Image(why) => write!(f, "Google Docs did not take the image, so it is not where you put it: {why}"),
             Error::Other(why) => write!(f, "{why}"),
         }
     }
 }
+
+/// One tab, before and after.
+#[derive(Clone, Copy)]
+pub struct Edit<'a> {
+    pub base: &'a Doc,
+    pub target: &'a Doc,
+    /// The images that were deleted on purpose.
+    pub gone: &'a HashSet<String>,
+}
+pub type Renamed = (String, String);
 
 type Res<T> = Result<T, Error>;
 
@@ -70,10 +84,26 @@ impl Backend {
             Backend::Sample => Ok(sample::load()),
         }
     }
-    pub async fn save(self, doc: &str, tab: &str, base: &Doc, target: &Doc, revision: Option<&str>) -> Res<Book> {
+    /// Also returns the images that got a new name: their old and new keys.
+    pub async fn save(self, doc: &str, tab: &str, edit: Edit<'_>, revision: Option<&str>) -> Res<(Book, Vec<Renamed>)> {
         match self {
-            Backend::Google => google::save(doc, tab, base, target, revision).await,
-            Backend::Sample => Ok(sample::save(tab, target)),
+            Backend::Google => google::save(doc, tab, edit, revision).await,
+            Backend::Sample => Ok((sample::save(tab, edit.target), vec![])),
+        }
+    }
+    /// Puts an image where Google Docs can take it from. Returns the temporary
+    /// doc that it is in, and its address.
+    pub async fn stage(self, image: &web_sys::Blob) -> Res<(String, String)> {
+        match self {
+            Backend::Google => google::stage(image).await,
+            Backend::Sample => Err(Error::Other("Connect Google Docs to add images.".into())),
+        }
+    }
+    /// Sends one of the requests in `graphlo_core::comments`.
+    pub async fn annotate(self, doc: &str, request: serde_json::Value, revision: Option<&str>) -> Res<()> {
+        match self {
+            Backend::Google => google::annotate(doc, request, revision).await,
+            Backend::Sample => Err(Error::Other("Connect Google Docs to use comments.".into())),
         }
     }
     /// Returns the new tab's id.

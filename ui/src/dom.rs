@@ -4,6 +4,7 @@
 //! list items included, because that is how Google Docs sees a document. The
 //! caret is given as an index into the document's cells.
 
+use crate::images;
 use graphlo_core::doc::*;
 use graphlo_core::tree::Tree;
 use std::fmt::Write;
@@ -49,15 +50,19 @@ pub fn render(doc: &Doc, tree: &Tree, book: &str) -> String {
             Block::Opaque(o) => {
                 let data = escape(&serde_json::to_string(o).unwrap_or_default());
                 let _ = write!(h, r#"<div class="opaque" contenteditable="false" data-opaque="{data}">"#);
+                o.images.iter().filter(|p| p.cell.is_none()).for_each(|p| image(&mut h, &p.id, &p.src, "Image", p.width));
                 if o.rows.is_empty() {
-                    let _ = write!(h, "<span>{}</span>", escape(&o.label));
+                    let _ = write!(h, "<div>{}</div>", escape(&o.label));
                 } else {
                     h.push_str("<table>");
-                    for r in &o.rows {
+                    for (y, r) in o.rows.iter().enumerate() {
                         h.push_str("<tr>");
-                        r.iter().for_each(|c| {
-                            let _ = write!(h, "<td>{}</td>", escape(c));
-                        });
+                        for (x, c) in r.iter().enumerate() {
+                            let _ = write!(h, "<td>{}", escape(c));
+                            let here = o.images.iter().filter(|p| p.cell == Some((y, x)));
+                            here.for_each(|p| image(&mut h, &p.id, &p.src, "Image", p.width));
+                            h.push_str("</td>");
+                        }
                         h.push_str("</tr>");
                     }
                     h.push_str("</table>");
@@ -68,6 +73,9 @@ pub fn render(doc: &Doc, tree: &Tree, book: &str) -> String {
                 let _ = write!(h, r#"<div class="b" data-kind="{}""#, kind_name(p.style.kind));
                 if let ParaKind::Heading(n) = p.style.kind {
                     let _ = write!(h, r#" role="heading" aria-level="{}""#, n + 1);
+                }
+                if p.style.align != Align::Start {
+                    let _ = write!(h, r#" data-align="{}""#, align_name(p.style.align));
                 }
                 if let Some((k, level)) = p.style.list {
                     let k = match k {
@@ -122,6 +130,9 @@ fn run(h: &mut String, text: &str, s: &Style, tree: &Tree, book: &str) {
         (s.italic, "<i>", "</i>"),
         (s.underline, "<u>", "</u>"),
         (s.strike, "<s>", "</s>"),
+        (s.script == Script::Super, "<sup>", "</sup>"),
+        (s.script == Script::Sub, "<sub>", "</sub>"),
+        (s.caps, r#"<span class="caps">"#, "</span>"),
     ] {
         if on {
             h.push_str(open);
@@ -142,21 +153,62 @@ fn run(h: &mut String, text: &str, s: &Style, tree: &Tree, book: &str) {
     close.iter().rev().for_each(|c| h.push_str(c));
 }
 
+/// `images::load` fills in those that are not known yet.
+fn image(h: &mut String, key: &str, src: &str, label: &str, width: Option<u32>) {
+    let (key, uri) = (escape(key), escape(src));
+    let _ = write!(h, r#"<img alt="{label}" draggable="false" data-image="{key}" data-src="{uri}""#);
+    if let Some(url) = images::known(&key) {
+        let _ = write!(h, r#" src="{url}""#);
+    }
+    if let Some(w) = width {
+        let _ = write!(h, r#" width="{w}""#);
+    }
+    h.push('>');
+}
+
+pub fn align_name(a: Align) -> &'static str {
+    match a {
+        Align::Start => "start",
+        Align::Center => "center",
+        Align::End => "end",
+        Align::Justify => "justify",
+    }
+}
+
 fn atom(h: &mut String, a: &Atom) {
     let data = escape(&serde_json::to_string(a).unwrap_or_default());
     let label = escape(&a.label);
-    let _ = write!(h, r#"<span class="atom" contenteditable="false" data-atom="{data}""#);
+    let class = if a.can_move() { "atom movable" } else { "atom" };
+    let _ = write!(h, r#"<span class="{class}" contenteditable="false" data-atom="{data}""#);
     if let Some(l) = &a.link {
         let _ = write!(h, r#" data-url="{}""#, escape(l));
     }
+    if let Some(why) = a.fixed.as_ref().filter(|_| a.image.is_some()) {
+        let _ = write!(h, r#" title="This image {}, so it can only be moved in Google Docs""#, escape(why));
+    }
     h.push('>');
     match &a.image {
-        Some(src) if src.starts_with("https://") => {
-            let _ = write!(h, r#"<img src="{}" alt="{label}" draggable="false">"#, escape(src));
-        }
+        Some(src) => image(h, &a.key, src, &label, a.width),
         _ => h.push_str(&label),
     }
     h.push_str("</span>");
+}
+
+/// Changes what the page on screen says of an atom, without drawing it again.
+pub fn touch(root: &Element, key: &str, change: &dyn Fn(&mut Atom)) {
+    let Ok(all) = root.query_selector_all("[data-atom]") else { return };
+    for e in (0..all.length()).filter_map(|i| all.item(i)?.dyn_into::<Element>().ok()) {
+        let Some(mut a) = e.get_attribute("data-atom").and_then(|a| serde_json::from_str::<Atom>(&a).ok()) else { continue };
+        if a.key != key {
+            continue;
+        }
+        change(&mut a);
+        let _ = e.set_attribute("data-atom", &serde_json::to_string(&a).unwrap_or_default());
+        if let Ok(Some(img)) = e.query_selector("img") {
+            let _ = img.set_attribute("data-image", &a.key);
+            let _ = img.set_attribute("data-src", a.image.as_deref().unwrap_or_default());
+        }
+    }
 }
 
 /// A place in the page: a node and an offset in it.
@@ -207,6 +259,12 @@ pub fn block_style(e: &Element) -> ParaStyle {
     ParaStyle {
         kind: kind_from(&attr("data-kind")),
         list: list_from(&attr("data-list")).map(|k| (k, attr("data-level").parse().unwrap_or(0))),
+        align: match attr("data-align").as_str() {
+            "center" => Align::Center,
+            "end" => Align::End,
+            "justify" => Align::Justify,
+            _ => Align::Start,
+        },
     }
 }
 
@@ -272,6 +330,9 @@ impl Reader<'_> {
             "U" => s.underline = true,
             "S" | "STRIKE" | "DEL" => s.strike = true,
             "CODE" => s.code = true,
+            "SUP" => s.script = Script::Super,
+            "SUB" => s.script = Script::Sub,
+            "SPAN" if e.class_name() == "caps" => s.caps = true,
             "A" => s.link = e.get_attribute("href").or(s.link),
             _ => {}
         }
@@ -362,6 +423,14 @@ pub fn caret_range(root: &Node, at: usize) -> Option<Range> {
     Some(r)
 }
 
+/// The part of the page that shows these cells.
+pub fn range(root: &Node, from: usize, to: usize) -> Option<Range> {
+    let r = caret_range(root, from)?;
+    let end = locate(root, to)?;
+    r.set_end(&end.0, end.1).ok()?;
+    Some(r)
+}
+
 /// Turns pasted HTML, from Google Docs or anywhere else, into blocks.
 /// `keep` says which links inside a doc still lead somewhere here.
 pub fn from_html(html: &str, keep: impl Fn(&str) -> bool + 'static) -> Option<Doc> {
@@ -418,6 +487,9 @@ impl Paste {
             "U" => s.underline = true,
             "S" | "STRIKE" | "DEL" => s.strike = true,
             "CODE" | "PRE" => s.code = true,
+            "SUP" => s.script = Script::Super,
+            "SUB" => s.script = Script::Sub,
+            "SPAN" if e.class_name() == "caps" => s.caps = true,
             "A" => s.link = e.get_attribute("href").filter(|h| h.starts_with("http") || (self.keep)(h)),
             _ => {}
         }
@@ -440,7 +512,7 @@ impl Paste {
             _ if own.is_some() => own,
             "H1" | "H2" | "H3" | "H4" | "H5" | "H6" => {
                 s.bold = false;
-                Some(ParaStyle { kind: kind_from(&tag.to_lowercase()), list: None })
+                Some(ParaStyle { kind: kind_from(&tag.to_lowercase()), ..Default::default() })
             }
             "LI" => {
                 let ordered = e.parent_element().is_some_and(|p| p.tag_name() == "OL");

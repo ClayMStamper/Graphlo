@@ -3,32 +3,45 @@
 //! One Google Doc is open at a time: the book. Its tabs are the pages. A book
 //! is always read whole, and written one tab at a time.
 
-use crate::backend::{Backend, Error, Found};
+use crate::backend::{Backend, Edit, Error, Found};
 use crate::shell::{self, Account};
-use crate::{google, store};
+use crate::{google, images, store};
 use gloo_timers::future::TimeoutFuture;
-use graphlo_core::doc::Doc;
+use graphlo_core::comments::{self, Action, Comment};
+use graphlo_core::doc::*;
 use graphlo_core::gdoc::Book;
 use graphlo_core::merge::merge;
+use graphlo_core::sync::{follow, index_of, renamed, without_images};
 use graphlo_core::tree::{Page, Tree};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 
 const SAVE_AFTER: u32 = 1200;
 const REFRESH_EVERY: u32 = 20_000;
 const DRAFT: &str = "graphlo.draft.";
 const VIEW: &str = "graphlo.view";
 const LAST: &str = "graphlo.last";
+const SIDE: &str = "graphlo.side";
+/// How many visited pages to remember.
+const TRAIL: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Page,
     Split,
     Graph,
+}
+
+/// What the panel on the right shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Chat,
+    Comments,
 }
 
 /// What the lines in the graph stand for.
@@ -45,6 +58,9 @@ pub enum Status {
     Problem(String),
 }
 
+/// A change to what is known of an image.
+pub type Touch = Arc<dyn Fn(&mut Atom) + Send + Sync>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dialog {
     None,
@@ -53,6 +69,26 @@ pub enum Dialog {
     OpenDoc,
     Delete(String),
     Link,
+    Settings,
+    Shortcuts,
+}
+
+/// A piece of a page: the selection, for one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    pub tab: String,
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
+    /// The page as it was then, which says what the positions mean.
+    pub doc: Doc,
+}
+
+/// Visited pages, and which of them this is.
+#[derive(Default)]
+struct Trail {
+    stops: Vec<(Found, String)>,
+    at: usize,
 }
 
 /// One tab. `base` is what the server has, `current` what is on screen.
@@ -75,6 +111,13 @@ struct Shelf {
     /// one side of either is out of date on the other.
     epoch: u32,
     edits: u32,
+    comments: Vec<Comment>,
+    /// Images that were deleted on purpose.
+    gone: HashSet<String>,
+    /// Images on their way up. Nothing is saved until they are there.
+    hold: u32,
+    /// When the images were last asked for again.
+    renewed: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +135,7 @@ struct Last {
 
 thread_local! {
     static SHELVES: RefCell<HashMap<String, Shelf>> = RefCell::default();
+    static VISITED: RefCell<Trail> = RefCell::default();
 }
 
 fn shelf<T>(book: &str, f: impl FnOnce(&mut Shelf) -> T) -> T {
@@ -124,6 +168,20 @@ pub struct App {
     pub name_me: RwSignal<Option<String>>,
     /// The page being renamed in the sidebar.
     pub renaming: RwSignal<Option<String>>,
+    pub side: RwSignal<Option<Side>>,
+    pub sidebar: RwSignal<bool>,
+    pub comments: RwSignal<Vec<Comment>>,
+    /// The comment that is lit up in the text.
+    pub comment: RwSignal<Option<String>>,
+    /// What a new comment will be about, while it is being written.
+    pub noting: RwSignal<Option<Picked>>,
+    pub picked: RwSignal<Option<Picked>>,
+    /// A place to scroll to as soon as its page is shown.
+    pub jump: RwSignal<Option<(String, usize, usize)>>,
+    /// Told about every change to what is known of an image: its key first.
+    touched: StoredValue<Option<Callback<(String, Touch)>>>,
+    /// Whether there are pages to go back and forward to.
+    pub ways: RwSignal<(bool, bool)>,
 }
 
 impl App {
@@ -144,7 +202,22 @@ impl App {
             loading: RwSignal::new(true),
             name_me: RwSignal::new(None),
             renaming: RwSignal::new(None),
+            side: RwSignal::new(store::get(SIDE).unwrap_or(None)),
+            sidebar: RwSignal::new(true),
+            comments: RwSignal::new(vec![]),
+            comment: RwSignal::new(None),
+            noting: RwSignal::new(None),
+            picked: RwSignal::new(None),
+            jump: RwSignal::new(None),
+            touched: StoredValue::new(None),
+            ways: RwSignal::new((false, false)),
         };
+        Effect::new(move || store::set(SIDE, &app.side.get()));
+        Effect::new(move || {
+            if let (Some(b), Some(tab)) = (app.book.get(), app.current.get()) {
+                app.visit(b, tab);
+            }
+        });
         Effect::new(move || store::set(VIEW, &(app.layout.get(), app.links.get())));
         Effect::new(move || {
             let (book, tab) = (app.book.get(), app.current.get());
@@ -160,6 +233,7 @@ impl App {
                 app.account.set(a);
                 if ready {
                     app.backend.set(Backend::Google);
+                    spawn_local(google::sweep());
                 }
             }
             app.start().await;
@@ -219,6 +293,10 @@ impl App {
         self.renaming.set(None);
         self.tree.set(Tree::default());
         self.refs.set(HashMap::new());
+        self.comments.set(vec![]);
+        self.comment.set(None);
+        self.noting.set(None);
+        self.picked.set(None);
         self.loading.set(false);
     }
 
@@ -272,7 +350,9 @@ impl App {
         }
         match self.backend.get_untracked().modified(&id).await {
             Ok(stamp) => {
-                if shelf(&id, |s| s.modified != stamp) && self.fetch(&id).await {
+                // Whether a comment counts as a change of the file is not said.
+                let watching = self.side.get_untracked() == Some(Side::Comments);
+                if (watching || shelf(&id, |s| s.modified != stamp)) && self.fetch(&id).await {
                     shelf(&id, |s| s.modified = stamp);
                 }
                 let trouble = matches!(self.status.get_untracked(), Status::Problem(_));
@@ -307,8 +387,17 @@ impl App {
     /// Takes in a book as the server has it, keeping local edits.
     fn receive(self, book: Book) {
         let id = book.id.clone();
+        // Moved in Google Docs, or by us when the answer got lost.
+        let renamed: Vec<_> = shelf(&id, |s| {
+            let pairs = |(p, doc): &(Page, Doc)| s.sessions.get(&p.id).map(|s| renamed(&s.base, doc)).unwrap_or_default();
+            book.tabs.iter().flat_map(pairs).collect()
+        });
+        for (old, new) in renamed {
+            self.rename_image(&id, &old, &new);
+        }
         let (changed, refs, dirty, settled) = shelf(&id, |s| {
             s.revision = book.revision;
+            s.comments = book.comments.clone();
             s.sessions.retain(|tab, _| book.tabs.iter().any(|(p, _)| p.id == *tab));
             let mut changed = vec![];
             let mut refs = HashMap::new();
@@ -332,6 +421,9 @@ impl App {
         if self.book_id() == id {
             if self.refs.with_untracked(|r| *r != refs) {
                 self.refs.set(refs);
+            }
+            if self.comments.with_untracked(|c| *c != book.comments) {
+                self.comments.set(book.comments);
             }
             if settled {
                 let tree = Tree::new(book.tabs.into_iter().map(|t| t.0));
@@ -371,8 +463,19 @@ impl App {
         shelf(&self.book_id(), |s| s.sessions.get(&tab).map(|s| s.current.clone()))
     }
 
+    pub fn page_doc(self, tab: &str) -> Option<Doc> {
+        shelf(&self.book_id(), |s| s.sessions.get(tab).map(|s| s.current.clone()))
+    }
+
     pub fn edited(self, doc: Doc) {
-        let (book, Some(tab)) = (self.book_id(), self.current.get_untracked()) else { return };
+        if let Some(tab) = self.current.get_untracked() {
+            self.put(tab, doc);
+        }
+    }
+
+    /// Takes in a new state of any page. It is not drawn.
+    pub fn put(self, tab: String, doc: Doc) {
+        let book = self.book_id();
         let refs = doc.references(&book);
         if self.refs.with_untracked(|r| r.get(&tab) != Some(&refs)) {
             self.refs.update(|r| {
@@ -391,6 +494,173 @@ impl App {
         if dirty {
             self.save_soon(&book);
         }
+    }
+
+    /// Google's addresses for images only last half an hour. Returns whether
+    /// there are new ones.
+    pub async fn renew_images(self) -> bool {
+        let (id, now) = (self.book_id(), js_sys::Date::now());
+        let due = shelf(&id, |s| now - std::mem::replace(&mut s.renewed, now) > 60_000.0);
+        due && self.backend.get_untracked() == Backend::Google && self.fetch(&id).await
+    }
+
+    /// Saves without waiting for a pause in the typing.
+    pub fn save_now(self) {
+        spawn_local(self.save(self.book_id()));
+    }
+
+    /// Saves, and returns whether everything arrived.
+    pub async fn settle(self) -> bool {
+        let book = self.book_id();
+        for _ in 0..60 {
+            if !shelf(&book, |s| s.saving) {
+                self.save(book.clone()).await;
+                if !shelf(&book, |s| s.saving || s.is_dirty()) {
+                    return true;
+                }
+                if matches!(self.status.get_untracked(), Status::Problem(_)) {
+                    return false;
+                }
+            }
+            TimeoutFuture::new(250).await;
+        }
+        false
+    }
+
+    // ---- Visited pages ----
+
+    fn visit(self, book: Found, tab: String) {
+        let ways = VISITED.with_borrow_mut(|v| {
+            let here = v.stops.get(v.at).is_some_and(|(b, t)| b.id == book.id && *t == tab);
+            if !here {
+                v.stops.truncate(v.at + 1);
+                v.stops.push((book, tab));
+                if v.stops.len() > TRAIL {
+                    v.stops.remove(0);
+                }
+                v.at = v.stops.len() - 1;
+            }
+            (v.at > 0, v.at + 1 < v.stops.len())
+        });
+        self.ways.set(ways);
+    }
+
+    /// To the page visited before this one, or after it.
+    pub fn travel(self, back: bool) {
+        let book = self.book_id();
+        let stop = VISITED.with_borrow_mut(|v| {
+            loop {
+                let to = if back { v.at.checked_sub(1)? } else { v.at + 1 };
+                let (b, tab) = v.stops.get(to)?.clone();
+                // A page that has been deleted since is left out.
+                if b.id == book && self.tree.with_untracked(|t| t.get(&tab).is_none()) {
+                    v.stops.remove(to);
+                    v.at -= back as usize;
+                    continue;
+                }
+                v.at = to;
+                return Some((b, tab));
+            }
+        });
+        if let Some((b, tab)) = stop {
+            self.open_book(b, Some(tab));
+        }
+    }
+
+    /// To the next page in the sidebar, or the one before.
+    pub fn neighbour(self, by: isize) {
+        let next = self.tree.with_untracked(|t| {
+            let all = t.walk();
+            let here = self.current.get_untracked()?;
+            let at = all.iter().position(|(id, _)| *id == here)?.checked_add_signed(by)?;
+            all.get(at).map(|(id, _)| id.clone())
+        });
+        if let Some(id) = next {
+            self.open(&id);
+        }
+    }
+
+    // ---- Comments ----
+
+    /// Where a comment is in the page as it is now.
+    pub fn place_of(self, c: &Comment) -> Option<(String, usize, usize)> {
+        let p = c.place.as_ref()?;
+        let (from, to) = shelf(&self.book_id(), |s| {
+            let s = s.sessions.get(&p.tab)?;
+            if s.base == s.current {
+                return Some((p.from, p.to));
+            }
+            // By its last character, so that it does not grow at the end.
+            let last = follow(&s.base, &s.current, p.to - 1);
+            Some((follow(&s.base, &s.current, p.from), last + 1))
+        })?;
+        (from < to).then(|| (p.tab.clone(), from, to))
+    }
+
+    /// Goes to the text that a comment is about.
+    pub fn show_comment(self, c: &Comment) {
+        self.comment.set(Some(c.id.clone()));
+        if let Some((tab, from, to)) = self.place_of(c) {
+            self.open(&tab);
+            self.jump.set(Some((tab, from, to)));
+        }
+    }
+
+    pub async fn add_comment(self, about: Picked, words: String) -> Result<(), String> {
+        let book = self.book_id();
+        for _ in 0..3 {
+            // Google has to have the text before a comment can be put on it.
+            if !self.settle().await {
+                return Err("The page has to be saved first.".into());
+            }
+            let at = shelf(&book, |s| {
+                let base = &s.sessions.get(&about.tab)?.base;
+                let mut from = follow(&about.doc, base, about.from);
+                let mut to = follow(&about.doc, base, about.to.max(1) - 1) + 1;
+                let cells = base.cells();
+                while from < to && cells.get(from).is_some_and(Cell::is_nl) {
+                    from += 1;
+                }
+                while from < to && cells.get(to - 1).is_none_or(Cell::is_nl) {
+                    to -= 1;
+                }
+                (from < to).then(|| (index_of(base, from), index_of(base, to), s.revision.clone()))
+            });
+            let Some((from, to, revision)) = at else { return Err("The text it was about is gone.".into()) };
+            let req = comments::insert(&about.tab, from, to, &words);
+            match self.backend.get_untracked().annotate(&book, req, revision.as_deref()).await {
+                Ok(()) => {
+                    self.fetch(&book).await;
+                    return Ok(());
+                }
+                // Most likely someone typed something. Look again.
+                Err(Error::Refused(400, why)) => {
+                    let old = revision;
+                    self.fetch(&book).await;
+                    if shelf(&book, |s| s.revision == old) {
+                        return Err(Error::Refused(400, why).to_string());
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("The doc keeps changing. Try again in a moment.".into())
+    }
+
+    async fn annotate(self, request: serde_json::Value) -> Result<(), String> {
+        let book = self.book_id();
+        self.backend.get_untracked().annotate(&book, request, None).await.map_err(|e| e.to_string())?;
+        self.fetch(&book).await;
+        Ok(())
+    }
+    pub async fn reply(self, comment: String, words: String) -> Result<(), String> {
+        self.annotate(comments::reply(&comment, &words)).await
+    }
+    pub async fn resolve(self, comment: String, action: Action) -> Result<(), String> {
+        self.annotate(comments::act(&comment, action)).await
+    }
+    pub async fn delete_comment(self, comment: String, post: Option<String>) -> Result<(), String> {
+        self.annotate(comments::delete(&comment, post.as_deref())).await
     }
 
     fn unsaved(self) -> usize {
@@ -415,31 +685,51 @@ impl App {
     /// Writes every changed tab of a book, one after the other.
     async fn save(self, book: String) {
         let backend = self.backend.get_untracked();
+        let mut trouble = None;
         loop {
             let work = shelf(&book, |s| {
-                if s.saving {
+                if s.saving || s.hold > 0 {
                     return None;
                 }
                 let (tab, session) = s.sessions.iter().find(|(_, s)| s.base != s.current)?;
-                let work = (tab.clone(), session.base.clone(), session.current.clone(), s.revision.clone());
+                let work = (tab.clone(), session.base.clone(), session.current.clone(), s.revision.clone(), s.gone.clone());
                 s.saving = true;
                 s.epoch += 1;
                 Some(work)
             });
-            let Some((tab, base, target, revision)) = work else { break };
-            let result = backend.save(&book, &tab, &base, &target, revision.as_deref()).await;
+            let Some((tab, base, target, revision, gone)) = work else { break };
+            let result = {
+                let edit = Edit { base: &base, target: &target, gone: &gone };
+                backend.save(&book, &tab, edit, revision.as_deref()).await
+            };
             shelf(&book, |s| {
                 s.saving = false;
                 s.epoch += 1;
                 if result.is_ok() {
                     if let Some(s) = s.sessions.get_mut(&tab) {
-                        s.base = target; // What the server was asked to become.
+                        s.base = target.clone(); // What the server was asked to become.
                     }
+                    s.gone.retain(|k| !gone.contains(k));
                 }
             });
             match result {
-                Ok(b) => self.receive(b),
+                Ok((b, renamed)) => {
+                    for (old, new) in renamed {
+                        self.rename_image(&book, &old, &new);
+                    }
+                    self.receive(b);
+                }
                 Err(Error::Conflict(b)) => self.receive(*b),
+                Err(e @ Error::Image(_)) => {
+                    trouble = Some(e);
+                    let still = without_images(&base, &target);
+                    shelf(&book, |s| {
+                        if let Some(s) = s.sessions.get_mut(&tab) {
+                            s.current = merge(&target, &s.current, &still);
+                        }
+                    });
+                    self.redraw.update(|n| *n += 1);
+                }
                 Err(e) => {
                     let retry = matches!(e, Error::Offline);
                     self.problem(e);
@@ -450,8 +740,97 @@ impl App {
                 }
             }
         }
-        if self.unsaved() == 0 {
+        if let Some(e) = trouble {
+            self.problem(e);
+        } else if self.unsaved() == 0 {
             self.status.set(Status::Saved);
+        }
+    }
+
+    // ---- Images ----
+
+    pub fn on_touch(self, f: Callback<(String, Touch)>) {
+        self.touched.set_value(Some(f));
+    }
+
+    /// Changes what is known of an image, wherever it is remembered.
+    fn touch(self, book: &str, key: &str, change: Touch) {
+        shelf(book, |s| {
+            for s in s.sessions.values_mut() {
+                for a in s.base.atoms_mut().chain(s.current.atoms_mut()).filter(|a| a.key == key) {
+                    change(a);
+                }
+            }
+        });
+        if self.book_id() == book {
+            if let Some(f) = self.touched.get_value() {
+                f.run((key.into(), change));
+            }
+        }
+    }
+    fn rename_image(self, book: &str, old: &str, new: &str) {
+        images::rename(old, new);
+        let new = new.to_string();
+        self.touch(book, old, Arc::new(move |a| a.key = new.clone()));
+    }
+
+    /// Says that an image went on purpose, or that it is wanted after all.
+    pub fn let_go(self, key: &str, go: bool) {
+        shelf(&self.book_id(), |s| if go { s.gone.insert(key.into()) } else { s.gone.remove(key) });
+    }
+
+    /// Whether Google has this image in one of the pages.
+    pub fn has_image(self, key: &str) -> bool {
+        shelf(&self.book_id(), |s| s.sessions.values().any(|s| s.base.atoms().any(|a| a.key == key)))
+    }
+
+    /// Uploads an image that is on the page already, and then saves. Has to be
+    /// called before the page with the image is handed over.
+    pub fn supply(self, key: String) {
+        let Some(blob) = images::blob(&key) else { return };
+        let (book, backend) = (self.book_id(), self.backend.get_untracked());
+        shelf(&book, |s| s.hold += 1);
+        self.status.set(Status::Saving);
+        spawn_local(async move {
+            let staged = backend.stage(&blob).await;
+            let failure = match &staged {
+                Ok((_, address)) => {
+                    let address = address.clone();
+                    self.touch(&book, &key, Arc::new(move |a| a.image = Some(address.clone())));
+                    None
+                }
+                Err(e) => {
+                    self.take_out(&book, &key);
+                    Some(e.to_string())
+                }
+            };
+            shelf(&book, |s| s.hold -= 1);
+            self.save(book.clone()).await;
+            if let Some(e) = failure {
+                self.status.set(Status::Problem(format!("The image was not added. {e}")));
+            }
+            let Ok((temporary, _)) = staged else { return };
+            // Google copies the image when it is inserted.
+            for _ in 0..600 {
+                if !shelf(&book, |s| s.saving || s.hold > 0 || s.is_dirty()) {
+                    return google::unstage(&temporary).await;
+                }
+                TimeoutFuture::new(1000).await;
+            }
+        });
+    }
+
+    /// Removes an image that could not be uploaded.
+    fn take_out(self, book: &str, key: &str) {
+        shelf(book, |s| {
+            for s in s.sessions.values_mut() {
+                if s.current.atoms().any(|a| a.key == key) {
+                    s.current = without(&s.current, key);
+                }
+            }
+        });
+        if self.book_id() == book {
+            self.redraw.update(|n| *n += 1);
         }
     }
 
@@ -645,6 +1024,7 @@ impl App {
             self.account.update(|a| a.signed_in = false);
             self.backend.set(Backend::Sample);
             SHELVES.with_borrow_mut(HashMap::clear);
+            VISITED.take();
             store::remove(LAST);
             self.start().await;
         });
@@ -655,6 +1035,26 @@ impl Shelf {
     fn is_dirty(&self) -> bool {
         self.sessions.values().any(|s| s.base != s.current)
     }
+}
+
+/// The page without one of its images. A line that had only the image goes too.
+pub fn without(doc: &Doc, key: &str) -> Doc {
+    let is = |i: &Inline| matches!(i, Inline::Atom(a) if a.key == key);
+    let mut doc = doc.clone();
+    let lines = doc.blocks.len();
+    doc.blocks.retain(|b| lines == 1 || !matches!(b, Block::Para(p) if matches!(&p.inlines[..], [i] if is(i))));
+    for b in &mut doc.blocks {
+        if let Block::Para(p) = b {
+            p.inlines.retain(|i| !is(i));
+        }
+    }
+    // Pieces of text that are next to each other now become one.
+    let doc = Doc::from_cells(doc.cells());
+    if matches!(doc.blocks.last(), Some(Block::Para(_))) { doc } else { closed(&doc) }
+}
+/// A Google Doc cannot end with a table.
+fn closed(doc: &Doc) -> Doc {
+    Doc { blocks: doc.blocks.iter().cloned().chain([Block::Para(Para::default())]).collect() }
 }
 
 impl Session {

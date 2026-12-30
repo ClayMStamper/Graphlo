@@ -1,5 +1,6 @@
 //! Reads the JSON that `documents.get` returns when asked for every tab.
 
+use crate::comments::{self, Comment};
 use crate::doc::*;
 use crate::tree::Page;
 use serde_json::Value;
@@ -16,6 +17,7 @@ pub struct Book {
     pub title: String,
     pub revision: Option<String>,
     pub tabs: Vec<(Page, Doc)>,
+    pub comments: Vec<Comment>,
 }
 
 pub fn parse_book(json: &Value) -> Book {
@@ -26,6 +28,7 @@ pub fn parse_book(json: &Value) -> Book {
         id: text(&json["documentId"]),
         title: text(&json["title"]),
         revision: json["revisionId"].as_str().map(Into::into),
+        comments: comments::parse(json, &tabs),
         tabs,
     }
 }
@@ -56,26 +59,38 @@ pub fn parse_tab(json: &Value) -> Doc {
         if el.get("sectionBreak").is_some() {
             // Every body opens with one, at index 0, outside the text.
             if start > 0 {
-                blocks.push(opaque(el, "Section break", len));
+                blocks.push(opaque(el, "Section break", len, json));
             }
         } else if let Some(p) = el.get("paragraph") {
             if p.get("positionedObjectIds").is_some_and(|v| !items(v).is_empty()) {
                 // Deleting this paragraph would take its floating image along.
-                let text = paragraph(p, json).plain();
-                blocks.push(opaque(el, &format!("Floating image · {text}"), len));
+                let mut b = opaque(el, &paragraph(p, json).plain(), len, json);
+                if let Block::Opaque(o) = &mut b {
+                    let floating = items(&p["positionedObjectIds"]).iter().filter_map(|id| {
+                        let id = id.as_str()?;
+                        let o = &json["positionedObjects"][id]["positionedObjectProperties"];
+                        picture(id, &o["embeddedObject"], None)
+                    });
+                    let floating: Vec<Picture> = floating.collect();
+                    o.images.splice(0..0, floating);
+                    if o.images.is_empty() && o.label.is_empty() {
+                        o.label = "Drawing".into();
+                    }
+                }
+                blocks.push(b);
             } else {
                 blocks.push(Block::Para(paragraph(p, json)));
             }
         } else if el.get("table").is_some() {
-            blocks.push(opaque(el, "Table", len));
+            blocks.push(opaque(el, "Table", len, json));
         } else if el.get("tableOfContents").is_some() {
-            let mut b = opaque(el, "Table of contents", len);
+            let mut b = opaque(el, "Table of contents", len, json);
             if let Block::Opaque(o) = &mut b {
                 o.links.clear();
             }
             blocks.push(b);
         } else {
-            blocks.push(opaque(el, "Unsupported content", len));
+            blocks.push(opaque(el, "Unsupported content", len, json));
         }
     }
     if blocks.is_empty() {
@@ -104,6 +119,12 @@ fn paragraph(p: &Value, json: &Value) -> Para {
             None => ParaKind::Normal,
         },
     };
+    let align = match ps["alignment"].as_str() {
+        Some("CENTER") => Align::Center,
+        Some("END") => Align::End,
+        Some("JUSTIFIED") => Align::Justify,
+        _ => Align::Start,
+    };
     let list = p.get("bullet").map(|b| {
         let level = b["nestingLevel"].as_u64().unwrap_or(0);
         let l = &json["lists"][b["listId"].as_str().unwrap_or("")]["listProperties"]
@@ -120,7 +141,7 @@ fn paragraph(p: &Value, json: &Value) -> Para {
         };
         (kind, level.min(8) as u8)
     });
-    let mut out = Para { style: ParaStyle { kind, list }, inlines: vec![] };
+    let mut out = Para { style: ParaStyle { kind, list, align }, inlines: vec![] };
     let els = items(&p["elements"]);
     for (i, el) in els.iter().enumerate() {
         let (start, end) = span(el);
@@ -147,6 +168,12 @@ fn text_style(s: &Value) -> Style {
         underline: on("underline"),
         strike: on("strikethrough"),
         code: CODE_FONTS.contains(&font),
+        script: match s["baselineOffset"].as_str() {
+            Some("SUPERSCRIPT") => Script::Super,
+            Some("SUBSCRIPT") => Script::Sub,
+            _ => Script::None,
+        },
+        caps: on("smallCaps"),
         link: link(&s["link"]),
     }
     .normalized()
@@ -168,7 +195,7 @@ fn link(l: &Value) -> Option<String> {
 }
 
 fn atom(el: &Value, len: u32, json: &Value) -> Atom {
-    let mut a = Atom { key: key(el), label: String::new(), len, link: None, image: None };
+    let mut a = Atom { key: key(el), len, ..Default::default() };
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     if let Some(r) = el.get("richLink") {
         let p = &r["richLinkProperties"];
@@ -186,7 +213,15 @@ fn atom(el: &Value, len: u32, json: &Value) -> Atom {
     } else if let Some(o) = el.get("inlineObjectElement") {
         let id = o["inlineObjectId"].as_str().unwrap_or("");
         let e = &json["inlineObjects"][id]["inlineObjectProperties"]["embeddedObject"];
-        a.image = e["imageProperties"]["contentUri"].as_str().map(Into::into);
+        if !id.is_empty() {
+            a.key = image_key(id);
+        }
+        if let Some(p) = picture(id, e, None) {
+            (a.image, a.width) = (Some(p.src), p.width);
+        }
+        let points = |v: &Value| v["magnitude"].as_f64().filter(|m| *m > 0.0);
+        a.size = points(&e["size"]["width"]).zip(points(&e["size"]["height"]));
+        a.fixed = fixed(o, e);
         a.label = text(&e["title"]);
         if a.label.is_empty() {
             a.label = "Image".into();
@@ -215,7 +250,73 @@ fn atom(el: &Value, len: u32, json: &Value) -> Atom {
     a
 }
 
-fn opaque(el: &Value, label: &str, len: u32) -> Block {
+/// The key of the image that Google calls `id`.
+pub fn image_key(id: &str) -> String {
+    format!("i{id}")
+}
+
+/// Moving an image means inserting it anew, and Google takes no more than its
+/// address and size then. So say what would be lost.
+fn fixed(element: &Value, embedded: &Value) -> Option<String> {
+    let image = &embedded["imageProperties"];
+    let set = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
+    let any = |v: &Value| v.as_object().is_some_and(|o| o.values().any(set));
+    let says = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let border = &embedded["embeddedObjectBorder"];
+    let why = if any(&image["cropProperties"]) {
+        "is cropped"
+    } else if set(&image["angle"]) {
+        "is rotated"
+    } else if ["brightness", "contrast", "transparency"].iter().any(|k| set(&image[k])) {
+        "has colour adjustments"
+    } else if border["propertyState"] == "RENDERED" && set(&border["width"]["magnitude"]) {
+        "has a border"
+    } else if says(&embedded["title"]) || says(&embedded["description"]) {
+        "has alt text"
+    } else if embedded.get("linkedContentReference").is_some() {
+        "is linked to a spreadsheet"
+    } else if element["textStyle"].get("link").is_some() {
+        "has a link"
+    } else if ["suggestedInsertionIds", "suggestedDeletionIds"].iter().any(|k| element.get(k).is_some()) {
+        "is part of a suggestion"
+    } else {
+        return None;
+    };
+    Some(why.into())
+}
+
+fn picture(id: &str, embedded: &Value, cell: Option<(usize, usize)>) -> Option<Picture> {
+    let src = embedded["imageProperties"]["contentUri"].as_str()?.to_string();
+    // Points, of which there are 72 in the 96 pixels of an inch.
+    let width = embedded["size"]["width"]["magnitude"].as_f64().map(|w| (w * 96.0 / 72.0).round() as u32);
+    Some(Picture { id: id.into(), src, width: width.filter(|w| *w > 0), cell })
+}
+
+/// The images that sit in the text somewhere inside `v`.
+fn collect_images(v: &Value, json: &Value, cell: Option<(usize, usize)>, out: &mut Vec<Picture>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| collect_images(x, json, cell, out)),
+        Value::Object(o) => {
+            if let Some(id) = o.get("inlineObjectId").and_then(Value::as_str) {
+                let e = &json["inlineObjects"][id]["inlineObjectProperties"]["embeddedObject"];
+                out.extend(picture(id, e, cell));
+            }
+            o.values().for_each(|x| collect_images(x, json, cell, out));
+        }
+        _ => {}
+    }
+}
+
+fn opaque(el: &Value, label: &str, len: u32, json: &Value) -> Block {
+    let mut images = vec![];
+    if let Some(p) = el.get("paragraph") {
+        collect_images(p, json, None, &mut images);
+    }
+    for (r, row) in items(&el["table"]["tableRows"]).iter().enumerate() {
+        for (c, x) in items(&row["tableCells"]).iter().enumerate() {
+            collect_images(x, json, Some((r, c)), &mut images);
+        }
+    }
     let mut links = vec![];
     collect_links(el, &mut links);
     let rows = items(&el["table"]["tableRows"])
@@ -231,7 +332,7 @@ fn opaque(el: &Value, label: &str, len: u32) -> Block {
                 .collect()
         })
         .collect();
-    Block::Opaque(Opaque { key: key(el), label: label.into(), len, rows, links })
+    Block::Opaque(Opaque { key: key(el), label: label.into(), len, rows, links, images })
 }
 
 fn collect_text(v: &Value, out: &mut String) {

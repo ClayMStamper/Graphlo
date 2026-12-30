@@ -18,6 +18,15 @@ who never open Graphlo keep working in Google Docs as usual.
 - **Editing that leaves the rest alone.** Only what you change is sent to Google, so
   colours, comments and layout made in Google Docs stay. If someone else edits
   the same doc, both sets of changes are kept.
+- **Images you can pick up.** Drag an image and the text makes room for it on the way; `Esc` puts it back.
+  Right-click the text to insert one from your computer, or drop or paste it in.
+- **Comments.** The doc's own Google Docs comments, next to the words they are about.
+  Write, answer, resolve and delete them in the panel on the right.
+- **Chat with Claude about the doc** (`Ctrl+J`). Ask questions, or ask for changes: each one shows
+  what goes out and what comes in, and nothing changes until you accept it. Earlier chats are kept,
+  and you can go on with them.
+- **Google Docs' shortcuts.** `Ctrl+/` lists them. The mouse's side buttons go back and forward
+  through the pages you visited.
 
 It starts with a sample doc, so you can try it before connecting anything.
 
@@ -36,6 +45,16 @@ There is no Graphlo markup. What you see in Google Docs is plain Google Docs.
 It works the other way too. All of these count as references when someone adds
 them in Google Docs: a link to a tab on any words, a link to a heading or bookmark in
 another tab, and a pasted address of a tab, linked or not.
+
+### Images from your computer
+
+They end up in the doc for good, as if you had dropped them into Google Docs. But Google only lets apps insert an
+image from a web address, so Graphlo takes a detour: it uploads the image inside a private temporary doc, hands Google
+the address that Google itself made for it, and then deletes that doc. Nothing is shared, though anyone who
+had that unguessable address could open the image for about half an hour. You may briefly see
+"Graphlo image (temporary)" in your Drive. If one is left behind, Graphlo deletes it at a later start.
+
+Google has no way to move an image either, so moving one inserts it again and deletes the old one, in a single step.
 
 ## Connect Google Docs
 
@@ -58,7 +77,36 @@ While the consent screen is in testing, Google ends each sign-in after seven day
 Publishing it stops that. With the wider permission, Google will warn that the app is unverified.
 
 The client and the sign-in are kept in the system's credential store. Graphlo has
-no server and talks only to Google.
+no server. It talks to Google, to GitHub when it looks for updates, and to the AI service
+when you use the chat.
+
+## Chat
+
+The chat runs [Claude Code](https://claude.com/claude-code) on your computer, with your own
+sign-in and plan. Install it and sign in once, and the chat finds it. Model and effort are
+set under the message field.
+
+With a question, Graphlo sends the text of all pages of the open doc, what you have selected, and the
+open comments on the current page. Claude Code gets no tools here, so it can only answer. It cannot
+reach your files, or change the doc by itself.
+
+Chats are saved on your computer only, one file each, in the `chats` folder of Graphlo's local app data
+(`%LOCALAPPDATA%\com.claymstamper.graphlo` on Windows). They are not encrypted, and contain text from the doc.
+Later versions of Graphlo open chats from earlier ones; `core/tests/chats` has a file of each format to make sure.
+Deleting a chat in the list deletes its file.
+
+To add another service, implement the `Service` trait in
+[`src-tauri/src/ai.rs`](src-tauri/src/ai.rs) and add it to `SERVICES`. The interface needs no change.
+
+## Install and update
+
+Installers for Windows, macOS and Linux are under
+[Releases](https://github.com/ClayMStamper/Graphlo/releases). They are not signed, so Windows and macOS
+warn about an unknown publisher the first time.
+
+**Settings → Check for updates** looks for a newer release. On Windows it installs it too, after
+comparing the download with the checksum GitHub lists. On a Mac it opens the download, and on Linux
+the download page. It checks by itself at startup only if you turn that on.
 
 ## Build it
 
@@ -82,15 +130,31 @@ npx @tauri-apps/cli@2 build       # make an installer
 | --- | --- |
 | `core` | Document model, sync, merging, page tree, graph physics. No browser, no network |
 | `ui` | The interface: Leptos, compiled to WebAssembly |
-| `src-tauri` | The desktop window and Google sign-in |
+| `src-tauri` | The desktop window, Google sign-in, AI services and updates |
 
 The part to be careful with is [`core/src/sync.rs`](core/src/sync.rs), which turns an edit into
 Google Docs requests. Its tests run tens of thousands of random edits against a
 stand-in that enforces the rules Google documents.
 
+### Release a version
+
+Set `version` in [`Cargo.toml`](Cargo.toml), commit, and push a tag that matches it:
+
+```sh
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+[GitHub Actions](.github/workflows/release.yml) builds the installers and publishes them once all of
+them are done.
+
 ## Limits
 
-- Tables, images and other objects are shown but edited in Google Docs. Graphlo never deletes them from a doc.
+- Tables, floating images and other objects are shown but edited in Google Docs. Graphlo never deletes them from a doc.
+- Images in the text that are cropped, rotated, recoloured, linked, or have a border or alt text stay where they are,
+  because moving them would lose that. Pointing at one says why. Graphlo does not resize images.
+- Page breaks, footnotes, suggestions, font sizes and paragraph indents have no controls
+  here, and so no shortcuts.
 - Google does not tell apps whether a checklist item is ticked, so Graphlo cannot show it.
 - Deleting a page deletes the pages inside it, as in Google Docs. Tabs have no trash,
   but the doc's version history has them.
