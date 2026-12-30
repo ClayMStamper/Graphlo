@@ -1,0 +1,262 @@
+//! Reads the JSON that `documents.get` returns.
+
+use crate::doc::*;
+use serde_json::Value;
+
+pub const CODE_FONT: &str = "Roboto Mono";
+const CODE_FONTS: [&str; 7] = [
+    CODE_FONT, "Courier New", "Consolas", "Source Code Pro", "Inconsolata", "Fira Code", "JetBrains Mono",
+];
+
+pub struct Remote {
+    pub doc: Doc,
+    pub revision: Option<String>,
+}
+
+pub fn parse(json: &Value) -> Remote {
+    let mut blocks = vec![];
+    for el in items(&json["body"]["content"]) {
+        let (start, end) = span(el);
+        let len = end.saturating_sub(start);
+        if el.get("sectionBreak").is_some() {
+            // Every body opens with one, at index 0, outside the text.
+            if start > 0 {
+                blocks.push(opaque(el, "Section break", len));
+            }
+        } else if let Some(p) = el.get("paragraph") {
+            if p.get("positionedObjectIds").is_some_and(|v| !items(v).is_empty()) {
+                // Deleting this paragraph would take its floating image along.
+                let text = paragraph(p, json).plain();
+                blocks.push(opaque(el, &format!("Floating image · {text}"), len));
+            } else {
+                blocks.push(Block::Para(paragraph(p, json)));
+            }
+        } else if el.get("table").is_some() {
+            blocks.push(opaque(el, "Table", len));
+        } else if el.get("tableOfContents").is_some() {
+            let mut b = opaque(el, "Table of contents", len);
+            if let Block::Opaque(o) = &mut b {
+                o.links.clear();
+            }
+            blocks.push(b);
+        } else {
+            blocks.push(opaque(el, "Unsupported content", len));
+        }
+    }
+    if blocks.is_empty() {
+        blocks = Doc::empty().blocks;
+    }
+    Remote { doc: Doc { blocks }, revision: json["revisionId"].as_str().map(Into::into) }
+}
+
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn span(el: &Value) -> (u32, u32) {
+    let n = |k: &str| el[k].as_u64().unwrap_or(0) as u32;
+    (n("startIndex"), n("endIndex"))
+}
+
+fn paragraph(p: &Value, json: &Value) -> Para {
+    let ps = &p["paragraphStyle"];
+    let named = ps["namedStyleType"].as_str().unwrap_or("");
+    let kind = match named {
+        "TITLE" => ParaKind::Title,
+        "SUBTITLE" => ParaKind::Subtitle,
+        _ => match named.strip_prefix("HEADING_").and_then(|n| n.parse().ok()) {
+            Some(n) => ParaKind::Heading(n),
+            None => ParaKind::Normal,
+        },
+    };
+    let list = p.get("bullet").map(|b| {
+        let level = b["nestingLevel"].as_u64().unwrap_or(0);
+        let l = &json["lists"][b["listId"].as_str().unwrap_or("")]["listProperties"]
+            ["nestingLevels"][level as usize];
+        let kind = if l.get("glyphSymbol").is_some() {
+            ListKind::Bullet
+        } else {
+            match l["glyphType"].as_str() {
+                // Docs reports a checklist as a level with neither glyph.
+                None | Some("GLYPH_TYPE_UNSPECIFIED") => ListKind::Check,
+                Some("NONE") => ListKind::Bullet,
+                Some(_) => ListKind::Number,
+            }
+        };
+        (kind, level.min(8) as u8)
+    });
+    let mut out = Para { style: ParaStyle { kind, list }, inlines: vec![] };
+    let els = items(&p["elements"]);
+    for (i, el) in els.iter().enumerate() {
+        let (start, end) = span(el);
+        let len = end.saturating_sub(start);
+        let run = el.get("textRun");
+        let content = run.and_then(|r| r["content"].as_str());
+        match content {
+            Some(c) if c.encode_utf16().count() as u32 == len => {
+                let c = if i + 1 == els.len() { c.strip_suffix('\n').unwrap_or(c) } else { c };
+                out.push_text(c, text_style(&run.unwrap()["textStyle"]));
+            }
+            _ => out.inlines.push(Inline::Atom(atom(el, len, json))),
+        }
+    }
+    out
+}
+
+fn text_style(s: &Value) -> Style {
+    let on = |k: &str| s[k].as_bool().unwrap_or(false);
+    let font = s["weightedFontFamily"]["fontFamily"].as_str().unwrap_or("");
+    Style {
+        bold: on("bold"),
+        italic: on("italic"),
+        underline: on("underline"),
+        strike: on("strikethrough"),
+        code: CODE_FONTS.contains(&font),
+        link: link(&s["link"]),
+    }
+    .normalized()
+}
+
+/// Links inside the document are kept as `#...` so they round-trip as "some
+/// link" and are never rewritten unless the text itself is retyped.
+fn link(l: &Value) -> Option<String> {
+    if let Some(u) = l["url"].as_str() {
+        return Some(u.into());
+    }
+    for (new, old, pre) in [("heading", "headingId", "heading"), ("bookmark", "bookmarkId", "bookmark")] {
+        if let Some(id) = l[new]["id"].as_str().or(l[old].as_str()) {
+            return Some(format!("#{pre}={id}"));
+        }
+    }
+    l["tabId"].as_str().map(|t| format!("#tab={t}"))
+}
+
+fn atom(el: &Value, len: u32, json: &Value) -> Atom {
+    let mut a = Atom { key: key(el), label: String::new(), len, link: None, image: None };
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    if let Some(r) = el.get("richLink") {
+        let p = &r["richLinkProperties"];
+        a.label = text(&p["title"]);
+        a.link = p["uri"].as_str().map(Into::into);
+        if a.label.is_empty() {
+            a.label = a.link.clone().unwrap_or("Link".into());
+        }
+    } else if let Some(p) = el.get("person") {
+        let p = &p["personProperties"];
+        a.label = text(&p["name"]);
+        if a.label.is_empty() {
+            a.label = text(&p["email"]);
+        }
+    } else if let Some(o) = el.get("inlineObjectElement") {
+        let id = o["inlineObjectId"].as_str().unwrap_or("");
+        let e = &json["inlineObjects"][id]["inlineObjectProperties"]["embeddedObject"];
+        a.image = e["imageProperties"]["contentUri"].as_str().map(Into::into);
+        a.label = text(&e["title"]);
+        if a.label.is_empty() {
+            a.label = "Image".into();
+        }
+    } else if let Some(d) = el.get("dateElement") {
+        a.label = text(&d["dateElementProperties"]["displayText"]);
+        if a.label.is_empty() {
+            a.label = "Date".into();
+        }
+    } else {
+        let names = [
+            ("horizontalRule", "Horizontal rule"),
+            ("pageBreak", "Page break"),
+            ("columnBreak", "Column break"),
+            ("footnoteReference", "Footnote"),
+            ("equation", "Equation"),
+            ("dropdown", "Dropdown"),
+            ("autoText", "Auto text"),
+        ];
+        a.label = names
+            .iter()
+            .find(|(k, _)| el.get(k).is_some())
+            .map_or("Unsupported content", |(_, n)| n)
+            .into();
+    }
+    a
+}
+
+fn opaque(el: &Value, label: &str, len: u32) -> Block {
+    let mut links = vec![];
+    collect_links(el, &mut links);
+    let rows = items(&el["table"]["tableRows"])
+        .iter()
+        .map(|r| {
+            items(&r["tableCells"])
+                .iter()
+                .map(|c| {
+                    let mut s = String::new();
+                    collect_text(&c["content"], &mut s);
+                    s.trim_end().to_string()
+                })
+                .collect()
+        })
+        .collect();
+    Block::Opaque(Opaque { key: key(el), label: label.into(), len, rows, links })
+}
+
+fn collect_text(v: &Value, out: &mut String) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| collect_text(x, out)),
+        Value::Object(o) => {
+            if let Some(c) = o.get("textRun").and_then(|t| t["content"].as_str()) {
+                out.push_str(c);
+            } else if let Some(t) = o.get("richLinkProperties").and_then(|t| t["title"].as_str()) {
+                out.push_str(t);
+            } else {
+                o.values().for_each(|x| collect_text(x, out));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_links(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| collect_links(x, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                match (k.as_str(), x) {
+                    ("url" | "uri", Value::String(s)) => out.push(s.clone()),
+                    _ => collect_links(x, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A content hash that ignores where in the document the element sits.
+fn key(el: &Value) -> String {
+    fn feed(v: &Value, h: &mut u64) {
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain([0xff]) {
+                *h = (*h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                eat("{");
+                for (k, x) in o {
+                    if k != "startIndex" && k != "endIndex" {
+                        for b in k.bytes() {
+                            *h = (*h ^ b as u64).wrapping_mul(0x100000001b3);
+                        }
+                        feed(x, h);
+                    }
+                }
+            }
+            Value::Array(a) => {
+                eat("[");
+                a.iter().for_each(|x| feed(x, h));
+            }
+            other => eat(&other.to_string()),
+        }
+    }
+    let mut h = 0xcbf29ce484222325;
+    feed(el, &mut h);
+    format!("k{h:016x}")
+}
